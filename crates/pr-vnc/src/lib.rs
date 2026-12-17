@@ -301,6 +301,46 @@ pub async fn read_rectangle_header<R: AsyncRead + Unpin>(
     })
 }
 
+/// 读取 `ServerCutText` 剪贴板文本载荷（在已读消息类型字节 `3` 之后调用）。
+pub async fn read_server_cut_text<R: AsyncRead + Unpin>(reader: &mut R) -> Result<String> {
+    let mut pad = [0u8; 3];
+    reader.read_exact(&mut pad).await?;
+    let len = reader.read_u32().await? as usize;
+    if len > 1024 * 1024 {
+        return Err(CoreError::Protocol(format!(
+            "VNC ServerCutText too large: {len}"
+        )));
+    }
+    let mut buf = vec![0u8; len];
+    reader.read_exact(&mut buf).await?;
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+/// 读取并应用一条 `FramebufferUpdate` 矩形到 `Framebuffer`（支持 `Raw`、`CopyRect`、`DesktopSize`）。
+pub async fn apply_next_rectangle<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    fb: &mut Framebuffer,
+) -> Result<RectangleHeader> {
+    let rect = read_rectangle_header(reader).await?;
+    if rect.encoding == VncEncoding::Raw as i32 {
+        let len = (rect.width as usize) * (rect.height as usize) * 4;
+        let mut data = vec![0u8; len];
+        reader.read_exact(&mut data).await?;
+        fb.apply_raw_rect(rect, &data)?;
+    } else if rect.encoding == VncEncoding::CopyRect as i32 {
+        let src_x = reader.read_u16().await?;
+        let src_y = reader.read_u16().await?;
+        fb.apply_copy_rect(rect, src_x, src_y)?;
+    } else if rect.encoding == VncEncoding::DesktopSize as i32 {
+        fb.resize(rect.width, rect.height);
+    } else {
+        return Err(CoreError::Unimplemented(
+            "unsupported VNC rectangle encoding (Tight/ZRLE pending)",
+        ));
+    }
+    Ok(rect)
+}
+
 /// 执行标准 RFB 3.8 版本与安全类型握手。
 pub async fn negotiate_rfb_3_8<S>(
     stream: &mut S,
@@ -553,6 +593,50 @@ mod tests {
             assert_eq!(rect.width, 64);
             assert_eq!(rect.encoding, VncEncoding::Raw as i32);
 
+            srv.await.unwrap();
+        });
+    }
+
+    #[test]
+    fn server_cut_text_and_apply_next_rectangle_over_duplex() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let (mut client, mut server) = duplex(1024);
+            let srv = tokio::spawn(async move {
+                // ServerCutText: pad(3) + len + body
+                server.write_all(&[0, 0, 0]).await.unwrap();
+                let msg = b"clip-ok";
+                server.write_u32(msg.len() as u32).await.unwrap();
+                server.write_all(msg).await.unwrap();
+
+                // Raw 1x1 red pixel at (0,0)
+                server.write_u16(0).await.unwrap();
+                server.write_u16(0).await.unwrap();
+                server.write_u16(1).await.unwrap();
+                server.write_u16(1).await.unwrap();
+                server.write_i32(VncEncoding::Raw as i32).await.unwrap();
+                server.write_all(&[255, 0, 0, 255]).await.unwrap();
+
+                // DesktopSize resize to 4x4
+                server.write_u16(0).await.unwrap();
+                server.write_u16(0).await.unwrap();
+                server.write_u16(4).await.unwrap();
+                server.write_u16(4).await.unwrap();
+                server
+                    .write_i32(VncEncoding::DesktopSize as i32)
+                    .await
+                    .unwrap();
+            });
+
+            let text = read_server_cut_text(&mut client).await.unwrap();
+            assert_eq!(text, "clip-ok");
+
+            let mut fb = Framebuffer::new(2, 2);
+            apply_next_rectangle(&mut client, &mut fb).await.unwrap();
+            assert_eq!(fb.pixel_at(0, 0), Some([255, 0, 0, 255]));
+
+            apply_next_rectangle(&mut client, &mut fb).await.unwrap();
+            assert_eq!((fb.width(), fb.height()), (4, 4));
             srv.await.unwrap();
         });
     }
