@@ -11,6 +11,7 @@
 //! - M0-13: [`input`] `0x17` AES-ECB 加密键鼠事件与窗口坐标映射
 //! - M1-2: [`capability`] 解码能力探测与自动回退 H.264 逻辑
 //! - M1-5: [`clipboard`] 双向剪贴板（`0x14`/`0x0b`/`0x06`）
+//! - M1-6: [`standard_mode`] 标准模式回退（`0x02` SetEncodings / `0x03` FBU）
 //! - M1-7: [`keyboard`] 修饰键状态与 `0x1a` 输入法源同步
 //! - M1-8: [`reconnect`] 断线指数退避重连、心跳超时与粘键清理
 //! - [`session`]: M0 端到端会话状态机编排
@@ -28,6 +29,7 @@ pub mod reconnect;
 pub mod record;
 pub mod session;
 pub mod srp_groups;
+pub mod standard_mode;
 
 pub use auth::{
     derive_wrap_key, frame_rsa1_envelope, parse_rsa1_envelope, Srp6aClient, Srp6aParams,
@@ -60,3 +62,7 @@ pub use record::{
 };
 pub use session::{AppleSession, AppleSessionConfig, SessionPhase};
 pub use srp_groups::{rfc5054_4096_modulus, RFC5054_4096_GENERATOR_G};
+pub use standard_mode::{
+    build_framebuffer_update_request, build_set_encodings, default_standard_encodings,
+    ENC_APPLE_3EA, ENC_APPLE_3F3, ENC_ZLIB,
+};
