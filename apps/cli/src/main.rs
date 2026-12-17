@@ -1,9 +1,11 @@
 use std::net::ToSocketAddrs;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use anyhow::Context;
 use clap::{Parser, Subcommand};
 use pr_apple::perform_handshake;
+use pr_discovery::discover_lan;
 use pr_net::connect_tcp;
 use tracing::info;
 
@@ -33,8 +35,12 @@ enum Commands {
         #[arg(long, default_value_t = true)]
         h264_only: bool,
     },
-    /// 列出局域网发现的远程主机（M1-9 实现）
-    List,
+    /// 列出局域网发现的远程主机（mDNS: _rfb._tcp / _rdp._tcp）
+    List {
+        /// 扫描超时时间（秒）
+        #[arg(short, long, default_value_t = 3)]
+        timeout_secs: u64,
+    },
 }
 
 #[tokio::main]
@@ -73,8 +79,18 @@ async fn main() -> anyhow::Result<()> {
                 "Next step: complete live type-33 RSA1/SRP-6a exchange & record layer (M0-3/M0-5/M0-6)."
             );
         }
-        Commands::List => {
-            println!("mDNS discovery (_rfb._tcp / _rdp._tcp) will be implemented in M1-9.");
+        Commands::List { timeout_secs } => {
+            let hosts = discover_lan(Duration::from_secs(timeout_secs)).await?;
+            if hosts.is_empty() {
+                println!("No _rfb._tcp / _rdp._tcp hosts discovered within {timeout_secs}s.");
+            } else {
+                for h in hosts {
+                    println!(
+                        "{:?}\t{}\t{}:{}",
+                        h.protocol, h.instance_name, h.hostname, h.port
+                    );
+                }
+            }
         }
     }
     Ok(())

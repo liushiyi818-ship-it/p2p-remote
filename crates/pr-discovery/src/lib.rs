@@ -1,8 +1,11 @@
-//! 局域网 mDNS / Bonjour 服务发现模型与缓存（M1-9：`_rfb._tcp`、`_rdp._tcp`）。
+//! 局域网 mDNS / Bonjour 服务发现（M1-9：`_rfb._tcp.local.`、`_rdp._tcp.local.`）。
+//! 基于纯 Rust `mdns-sd`（Apache-2.0 OR MIT）。
 
 use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
 
-use pr_core::ProtocolKind;
+use mdns_sd::{ServiceDaemon, ServiceEvent};
+use pr_core::{CoreError, ProtocolKind, Result};
 
 pub const SERVICE_RFB_TCP: &str = "_rfb._tcp.local.";
 pub const SERVICE_RDP_TCP: &str = "_rdp._tcp.local.";
@@ -72,6 +75,58 @@ impl DiscoveryCache {
             .filter(|h| h.protocol == protocol)
             .collect()
     }
+}
+
+/// 主动在局域网扫描 `_rfb._tcp.local.` 与 `_rdp._tcp.local.` 服务。
+pub async fn discover_lan(timeout: Duration) -> Result<Vec<DiscoveredHost>> {
+    let daemon = ServiceDaemon::new()
+        .map_err(|e| CoreError::Protocol(format!("failed to start mDNS daemon: {e}")))?;
+
+    let rfb_rx = daemon
+        .browse(SERVICE_RFB_TCP)
+        .map_err(|e| CoreError::Protocol(format!("failed to browse {SERVICE_RFB_TCP}: {e}")))?;
+    let rdp_rx = daemon
+        .browse(SERVICE_RDP_TCP)
+        .map_err(|e| CoreError::Protocol(format!("failed to browse {SERVICE_RDP_TCP}: {e}")))?;
+
+    let deadline = Instant::now() + timeout;
+    let mut cache = DiscoveryCache::new();
+
+    while Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let slice = remaining.min(Duration::from_millis(100));
+
+        tokio::select! {
+            ev = rfb_rx.recv_async() => {
+                if let Ok(ServiceEvent::ServiceResolved(info)) = ev {
+                    if let Some(host) = DiscoveredHost::from_service(
+                        info.get_fullname(),
+                        info.get_hostname(),
+                        info.get_port(),
+                        SERVICE_RFB_TCP,
+                    ) {
+                        cache.upsert(host);
+                    }
+                }
+            }
+            ev = rdp_rx.recv_async() => {
+                if let Ok(ServiceEvent::ServiceResolved(info)) = ev {
+                    if let Some(host) = DiscoveredHost::from_service(
+                        info.get_fullname(),
+                        info.get_hostname(),
+                        info.get_port(),
+                        SERVICE_RDP_TCP,
+                    ) {
+                        cache.upsert(host);
+                    }
+                }
+            }
+            _ = tokio::time::sleep(slice) => {}
+        }
+    }
+
+    let _ = daemon.shutdown();
+    Ok(cache.list().into_iter().cloned().collect())
 }
 
 #[cfg(test)]
