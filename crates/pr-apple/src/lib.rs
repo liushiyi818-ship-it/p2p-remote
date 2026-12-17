@@ -11,6 +11,7 @@
 //! - M0-13: [`input`] `0x17` AES-ECB 加密键鼠事件与窗口坐标映射
 //! - M1-5: [`clipboard`] 双向剪贴板（`0x14`/`0x0b`/`0x06`）
 //! - M1-7: [`keyboard`] 修饰键状态与 `0x1a` 输入法源同步
+//! - M1-8: [`reconnect`] 断线指数退避重连、心跳超时与粘键清理
 //! - [`session`]: M0 端到端会话状态机编排
 
 pub mod auth;
@@ -21,6 +22,7 @@ pub mod input;
 pub mod keyboard;
 pub mod known_hosts;
 pub mod media_offer;
+pub mod reconnect;
 pub mod record;
 pub mod session;
 pub mod srp_groups;
@@ -48,6 +50,7 @@ pub use media_offer::{
     decode_media_answer, encode_media_offer, MediaStreamAnswer, MediaStreamOffer,
     DEFAULT_MEDIA_UDP_PORT, RTP_PAYLOAD_H264,
 };
+pub use reconnect::{cleanup_session_keys, HeartbeatMonitor, ReconnectPolicy};
 pub use record::{
     build_set_encryption, compute_record_mac, EncryptionMode, RecordLayer, RecordReassembler,
     MSG_REKEY,

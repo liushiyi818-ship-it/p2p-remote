@@ -1,7 +1,12 @@
 //! 网络抽象层：M0–M3 使用直连系统 TCP/UDP，M4 无缝切换到 tsnet。
 
-use pr_core::Result;
+pub mod udp;
+
 use std::net::SocketAddr;
+
+use pr_core::Result;
+
+pub use udp::{bind_udp, send_keepalive};
 
 /// 传输层抽象：后续 M4 的 tailnet 只需实现此 trait 即可复用上层协议代码。
 pub trait NetTransport: Send + Sync {
