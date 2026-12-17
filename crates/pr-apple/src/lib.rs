@@ -9,6 +9,7 @@
 //! - M0-7/M0-8: [`display`] `0x1d` SetDisplayConfiguration、`0x09` AutoFBU、`0x450/0x451` 元数据解析
 //! - M0-9: [`media_offer`] `0x1c` MediaStreamOptions（默认 H.264 payload 123，`tilesPerFrame=1`）
 //! - M0-13: [`input`] `0x17` AES-ECB 加密键鼠事件与窗口坐标映射
+//! - [`session`]: M0 端到端会话状态机编排
 
 pub mod auth;
 pub mod display;
@@ -17,6 +18,7 @@ pub mod input;
 pub mod known_hosts;
 pub mod media_offer;
 pub mod record;
+pub mod session;
 pub mod srp_groups;
 
 pub use auth::{
@@ -41,4 +43,5 @@ pub use record::{
     build_set_encryption, compute_record_mac, EncryptionMode, RecordLayer, RecordReassembler,
     MSG_REKEY,
 };
+pub use session::{AppleSession, AppleSessionConfig, SessionPhase};
 pub use srp_groups::{rfc5054_4096_modulus, RFC5054_4096_GENERATOR_G};
