@@ -1,0 +1,24 @@
+[package]
+name = "pr-apple"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+pr-core.workspace = true
+pr-net.workspace = true
+tokio.workspace = true
+bytes.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+aes.workspace = true
+cbc.workspace = true
+sha1.workspace = true
+sha2.workspace = true
+hmac.workspace = true
+pbkdf2.workspace = true
+num-bigint.workspace = true
+rsa.workspace = true
+rand.workspace = true
+tracing.workspace = true

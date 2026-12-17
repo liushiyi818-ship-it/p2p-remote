@@ -1,0 +1,14 @@
+/target
+**/*.rs.bk
+*.swp
+*.swo
+.DS_Store
+.env
+known_hosts
+*.pcap
+*.pcapng
+*.h264
+*.hevc
+apps/flutter/.dart_tool/
+apps/flutter/build/
+apps/flutter/.flutter-plugins*

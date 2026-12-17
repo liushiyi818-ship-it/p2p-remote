@@ -1,0 +1,18 @@
+[package]
+name = "prdesk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+pr-core.workspace = true
+pr-apple.workspace = true
+pr-media.workspace = true
+pr-decode.workspace = true
+pr-net.workspace = true
+tokio.workspace = true
+clap.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

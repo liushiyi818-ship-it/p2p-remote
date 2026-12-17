@@ -1,0 +1,25 @@
+name: p2p_remote_flutter
+description: "p2p-remote Windows & Android client (connects to Rust core via flutter_rust_bridge)"
+publish_to: "none"
+version: 0.1.0+1
+
+environment:
+  sdk: ">=3.4.0 <4.0.0"
+  flutter: ">=3.22.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+  # M2-4 / M2-6 规划依赖（生成工程后执行 flutter pub get）：
+  # flutter_rust_bridge: ^2.0.0
+  # flutter_secure_storage: ^9.2.0
+  # xterm: ^4.0.0
+  # path_provider: ^2.1.0
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^4.0.0
+
+flutter:
+  uses-material-design: true

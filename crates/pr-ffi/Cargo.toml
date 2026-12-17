@@ -1,0 +1,23 @@
+[package]
+name = "pr-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+crate-type = ["rlib", "cdylib", "staticlib"]
+
+[dependencies]
+pr-core.workspace = true
+pr-apple.workspace = true
+pr-media.workspace = true
+pr-decode.workspace = true
+pr-net.workspace = true
+pr-rdp.workspace = true
+pr-vnc.workspace = true
+pr-ssh.workspace = true
+pr-discovery.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true

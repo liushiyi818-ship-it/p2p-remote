@@ -1,0 +1,41 @@
+//! Apple 屏幕共享高性能模式协议（RFB 003.889）。
+//!
+//! 已实现里程碑模块：
+//! - M0-2: [`handshake`] 版本 `003.889` 与安全类型协商
+//! - M0-3: [`auth`] type 33（RSA1 信封 + SRP-6a / PBKDF2-HMAC-SHA512 / `SHA256(K)[0:16]`）
+//! - M0-4: [`known_hosts`] 首次连接 RSA 公钥 TOFU 固定
+//! - M0-5/M0-6: [`record`] AES-128-CBC 持续记录层、`SHA-1(seq || plaintext)` 校验、`0x44f` 重新密钥
+//! - M0-7/M0-8: [`display`] `0x1d` SetDisplayConfiguration、`0x09` AutoFBU、`0x450/0x451` 元数据解析
+//! - M0-9: [`media_offer`] `0x1c` MediaStreamOptions（默认 H.264 payload 123，`tilesPerFrame=1`）
+//! - M0-13: [`input`] `0x17` AES-ECB 加密键鼠事件与窗口坐标映射
+
+pub mod auth;
+pub mod display;
+pub mod handshake;
+pub mod input;
+pub mod known_hosts;
+pub mod media_offer;
+pub mod record;
+
+pub use auth::{
+    derive_wrap_key, frame_rsa1_envelope, parse_rsa1_envelope, Srp6aClient, Srp6aParams,
+    Srp6aSessionProof,
+};
+pub use display::{
+    build_auto_fbu, build_set_display_configuration, parse_metadata_message, DisplayConfig,
+    MetadataEvent,
+};
+pub use handshake::{
+    perform_handshake, read_security_result, HandshakeResult, RfbVersion, SelectedSecurityType,
+    RFB_VERSION_APPLE, SECURITY_TYPE_APPLE_AUTH,
+};
+pub use input::{CoordinateMapper, InputCipher, MSG_ENCRYPTED_INPUT};
+pub use known_hosts::{compute_fingerprint_sha256, HostKeyStatus, KnownHostsStore};
+pub use media_offer::{
+    decode_media_answer, encode_media_offer, MediaStreamAnswer, MediaStreamOffer,
+    DEFAULT_MEDIA_UDP_PORT, RTP_PAYLOAD_H264,
+};
+pub use record::{
+    build_set_encryption, compute_record_mac, EncryptionMode, RecordLayer, RecordReassembler,
+    MSG_REKEY,
+};
