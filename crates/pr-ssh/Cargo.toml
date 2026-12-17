@@ -9,3 +9,4 @@ rust-version.workspace = true
 pr-core.workspace = true
 tokio.workspace = true
 serde.workspace = true
+russh = { version = "0.66", default-features = false, features = ["ring", "flate2", "cipher-aes-ctr", "cipher-aes-cbc", "kex-dh"] }

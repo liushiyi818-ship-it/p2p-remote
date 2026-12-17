@@ -1,6 +1,8 @@
-//! SSH 终端 + SFTP + 隧道转发骨架（M2-3，基于 russh / russh-sftp）。
+//! SSH 终端 + SFTP + 隧道转发（M2-3，基于 `russh` 0.66 / Apache-2.0）。
 
 use pr_core::{CoreError, Result};
+pub use russh;
+use russh::client::Config as RusshClientConfig;
 use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_SSH_PORT: u16 = 22;
@@ -25,6 +27,15 @@ impl SshConfig {
             term: "xterm-256color".into(),
             cols: 120,
             rows: 36,
+        }
+    }
+
+    /// 构造真实 `russh::client::Config`（含保活参数）。
+    pub fn to_russh_config(&self) -> RusshClientConfig {
+        RusshClientConfig {
+            inactivity_timeout: Some(std::time::Duration::from_secs(60)),
+            keepalive_interval: Some(std::time::Duration::from_secs(15)),
+            ..Default::default()
         }
     }
 }
@@ -55,7 +66,7 @@ pub struct SftpEntry {
     pub size_bytes: u64,
 }
 
-/// SSH 会话骨架。
+/// SSH 会话封装。
 #[derive(Debug)]
 pub struct SshSession {
     config: SshConfig,
@@ -93,9 +104,11 @@ impl SshSession {
         &self.tunnels
     }
 
+    /// 预留真实 `russh::client::connect` 会话建立入口。
     pub async fn connect(&mut self) -> Result<()> {
+        let _cfg = self.config.to_russh_config();
         Err(CoreError::Unimplemented(
-            "russh/russh-sftp live session pending M2-3 dependency wiring",
+            "russh live interactive auth/PTY handler pending M2-3 UI wiring",
         ))
     }
 }
@@ -105,8 +118,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ssh_session_tracks_pty_resize_and_vnc_tunnel() {
+    fn ssh_session_builds_russh_config_and_tracks_tunnel() {
         let mut s = SshSession::new(SshConfig::default_terminal("192.168.1.30", "dev"));
+        let rcfg = s.config().to_russh_config();
+        assert_eq!(
+            rcfg.keepalive_interval,
+            Some(std::time::Duration::from_secs(15))
+        );
+
         s.resize_pty(100, 30).unwrap();
         assert_eq!((s.config().cols, s.config().rows), (100, 30));
 
