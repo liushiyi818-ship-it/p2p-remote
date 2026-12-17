@@ -6,16 +6,45 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use pr_apple::{
-    build_set_display_configuration, DisplayConfig, MediaStreamOffer, DEFAULT_MEDIA_UDP_PORT,
+    build_set_display_configuration, input::encode_input_block, DisplayConfig, MediaStreamOffer,
+    DEFAULT_MEDIA_UDP_PORT,
 };
 use pr_core::{CoreError, InputEvent, ProtocolKind, Result, SessionEvent, VideoCodec};
 use pr_decode::{D3d11DecoderConfig, DecoderBackend, MediaCodecConfig};
+use pr_discovery::{discover_lan, DiscoveredHost};
 use pr_rdp::RdpConfig;
 use pr_ssh::SshConfig;
 use pr_vnc::VncConfig;
 use serde::{Deserialize, Serialize};
+
+/// 跨语言局域网设备 DTO（供 Flutter 设备列表展示）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FfiDeviceInfo {
+    pub instance_name: String,
+    pub hostname: String,
+    pub port: u16,
+    pub protocol: ProtocolKind,
+}
+
+impl From<DiscoveredHost> for FfiDeviceInfo {
+    fn from(h: DiscoveredHost) -> Self {
+        Self {
+            instance_name: h.instance_name,
+            hostname: h.hostname,
+            port: h.port,
+            protocol: h.protocol,
+        }
+    }
+}
+
+/// 扫描局域网 mDNS 设备并返回跨语言 DTO 列表。
+pub async fn discover_lan_devices(timeout_ms: u64) -> Result<Vec<FfiDeviceInfo>> {
+    let hosts = discover_lan(Duration::from_millis(timeout_ms.clamp(200, 10_000))).await?;
+    Ok(hosts.into_iter().map(FfiDeviceInfo::from).collect())
+}
 
 /// 跨语言连接配置 DTO。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -103,6 +132,18 @@ impl FfiConnectConfig {
     }
 }
 
+/// 从 JSON 反序列化连接配置（便于 C-ABI / MethodChannel 快速联调）。
+pub fn connect_config_from_json(json: &str) -> Result<FfiConnectConfig> {
+    serde_json::from_str(json)
+        .map_err(|e| CoreError::Protocol(format!("invalid connect config json: {e}")))
+}
+
+/// 将会话快照序列化为 JSON。
+pub fn snapshot_to_json(snapshot: &SessionSnapshot) -> Result<String> {
+    serde_json::to_string(snapshot)
+        .map_err(|e| CoreError::Protocol(format!("failed to serialize snapshot: {e}")))
+}
+
 /// 外部纹理句柄抽象（零拷贝交给 Flutter `Texture` widget）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ExternalTextureHandle {
@@ -123,6 +164,15 @@ pub fn recommended_decoder_h264_only(backend: DecoderBackend) -> bool {
     }
 }
 
+/// 按协议将统一 `InputEvent` 编码为对应协议的明文线缆字节（调试/单测/分发用）。
+pub fn encode_input_for_protocol(protocol: ProtocolKind, event: &InputEvent) -> Vec<u8> {
+    match protocol {
+        ProtocolKind::AppleScreenSharing => encode_input_block(event).to_vec(),
+        ProtocolKind::Vnc => pr_vnc::encode_input_event(event),
+        ProtocolKind::Rdp | ProtocolKind::Ssh => Vec::new(),
+    }
+}
+
 /// 当前会话状态快照。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionSnapshot {
@@ -130,6 +180,8 @@ pub struct SessionSnapshot {
     pub host: String,
     pub protocol: ProtocolKind,
     pub negotiated_codec: VideoCodec,
+    pub width: u32,
+    pub height: u32,
     pub texture: ExternalTextureHandle,
     pub connected: bool,
 }
@@ -199,6 +251,35 @@ impl SessionManager {
         Ok(())
     }
 
+    /// 解绑平台外部纹理（例如页面销毁或切换到后台时释放资源）。
+    pub fn detach_texture(&self, session_id: u64) -> Result<()> {
+        self.attach_texture(session_id, ExternalTextureHandle::Unassigned)
+    }
+
+    /// 请求动态更新会话分辨率与刷新率。
+    pub fn update_display(
+        &self,
+        session_id: u64,
+        width: u32,
+        height: u32,
+        refresh_hz: u16,
+    ) -> Result<SessionSnapshot> {
+        if width == 0 || height == 0 || refresh_hz == 0 {
+            return Err(CoreError::Protocol(
+                "display dimensions and refresh_hz must be non-zero".into(),
+            ));
+        }
+        let mut guard = self.inner.lock().expect("session manager poisoned");
+        let rec = guard
+            .sessions
+            .get_mut(&session_id)
+            .ok_or_else(|| CoreError::Protocol(format!("unknown session_id={session_id}")))?;
+        rec.config.width = width;
+        rec.config.height = height;
+        rec.config.refresh_hz = refresh_hz;
+        Ok(snapshot_from(session_id, rec))
+    }
+
     /// 标记会话进入已连接状态（M2 接入真实传输任务后由内核回调驱动）。
     pub fn mark_connected(&self, session_id: u64) -> Result<SessionSnapshot> {
         let mut guard = self.inner.lock().expect("session manager poisoned");
@@ -215,12 +296,13 @@ impl SessionManager {
     }
 
     /// 投递统一输入事件（触控板/直触/键盘均已映射为 `InputEvent`）。
-    pub fn send_input(&self, session_id: u64, _event: InputEvent) -> Result<usize> {
+    pub fn send_input(&self, session_id: u64, event: InputEvent) -> Result<usize> {
         let mut guard = self.inner.lock().expect("session manager poisoned");
         let rec = guard
             .sessions
             .get_mut(&session_id)
             .ok_or_else(|| CoreError::Protocol(format!("unknown session_id={session_id}")))?;
+        let _encoded = encode_input_for_protocol(rec.config.protocol, &event);
         rec.last_input_count += 1;
         Ok(rec.last_input_count)
     }
@@ -233,6 +315,18 @@ impl SessionManager {
             .get(&session_id)
             .ok_or_else(|| CoreError::Protocol(format!("unknown session_id={session_id}")))?;
         Ok(snapshot_from(session_id, rec))
+    }
+
+    /// 按 `session_id` 升序返回全部活跃会话快照。
+    pub fn list_snapshots(&self) -> Vec<SessionSnapshot> {
+        let guard = self.inner.lock().expect("session manager poisoned");
+        let mut list: Vec<SessionSnapshot> = guard
+            .sessions
+            .iter()
+            .map(|(&id, rec)| snapshot_from(id, rec))
+            .collect();
+        list.sort_by_key(|s| s.session_id);
+        list
     }
 
     /// 弹出当前缓存的事件队列（供 Flutter 事件流消费）。
@@ -263,6 +357,8 @@ fn snapshot_from(session_id: u64, rec: &SessionRecord) -> SessionSnapshot {
         host: rec.config.host.clone(),
         protocol: rec.config.protocol,
         negotiated_codec,
+        width: rec.config.width,
+        height: rec.config.height,
         texture: rec.texture,
         connected: rec.connected,
     }
@@ -276,6 +372,10 @@ mod tests {
     fn session_lifecycle_and_texture_binding() {
         let mgr = SessionManager::new();
         let cfg = FfiConnectConfig::apple_lan_default("mac.local", Some("dev".into()));
+        let json = serde_json::to_string(&cfg).unwrap();
+        let roundtrip = connect_config_from_json(&json).unwrap();
+        assert_eq!(roundtrip, cfg);
+
         assert_eq!(cfg.to_media_offer().payload_type, 123);
         assert_eq!(cfg.to_apple_display_packet()[0], 0x1d);
         assert!(cfg.describe_backend().contains("apple-rfb-003.889"));
@@ -283,6 +383,7 @@ mod tests {
         assert!(recommended_decoder_h264_only(DecoderBackend::MediaCodec));
 
         let sid = mgr.create_session(cfg);
+        assert_eq!(mgr.list_snapshots().len(), 1);
 
         mgr.attach_texture(
             sid,
@@ -296,15 +397,38 @@ mod tests {
             snap.texture,
             ExternalTextureHandle::AndroidSurfaceTexture { texture_id: 42 }
         );
+        assert!(snapshot_to_json(&snap).unwrap().contains("mac.local"));
+
+        let resized = mgr.update_display(sid, 2560, 1440, 60).unwrap();
+        assert_eq!((resized.width, resized.height), (2560, 1440));
+        assert!(mgr.update_display(sid, 0, 1080, 60).is_err());
+
+        mgr.detach_texture(sid).unwrap();
+        assert_eq!(
+            mgr.snapshot(sid).unwrap().texture,
+            ExternalTextureHandle::Unassigned
+        );
 
         let count = mgr
             .send_input(sid, InputEvent::PointerMove { x: 100, y: 200 })
             .unwrap();
         assert_eq!(count, 1);
 
+        let vnc_bytes = encode_input_for_protocol(
+            ProtocolKind::Vnc,
+            &InputEvent::Key {
+                keysym: 0x0041,
+                keycode: 0,
+                pressed: true,
+            },
+        );
+        assert_eq!(vnc_bytes.len(), 8);
+        assert_eq!(vnc_bytes[0], pr_vnc::MSG_KEY_EVENT);
+
         let events = mgr.drain_events(sid).unwrap();
         assert_eq!(events.len(), 2);
         assert!(mgr.close_session(sid));
         assert!(mgr.snapshot(sid).is_err());
+        assert!(mgr.list_snapshots().is_empty());
     }
 }

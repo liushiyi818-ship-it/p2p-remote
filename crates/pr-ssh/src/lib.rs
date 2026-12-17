@@ -7,6 +7,14 @@ use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_SSH_PORT: u16 = 22;
 
+/// SSH 认证方式（不持久化明文密码，仅在内存或系统 Keychain 传递）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SshAuthMethod {
+    Password,
+    PublicKeyFile { key_path: String },
+    Agent,
+}
+
 /// SSH 连接配置。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SshConfig {
@@ -16,6 +24,7 @@ pub struct SshConfig {
     pub term: String,
     pub cols: u16,
     pub rows: u16,
+    pub auth: SshAuthMethod,
 }
 
 impl SshConfig {
@@ -27,6 +36,7 @@ impl SshConfig {
             term: "xterm-256color".into(),
             cols: 120,
             rows: 36,
+            auth: SshAuthMethod::Password,
         }
     }
 
@@ -38,6 +48,15 @@ impl SshConfig {
             ..Default::default()
         }
     }
+}
+
+/// PTY 尺寸变更请求 DTO（供 Flutter `xterm` 回调传递）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PtyResize {
+    pub cols: u16,
+    pub rows: u16,
+    pub pixel_width: u32,
+    pub pixel_height: u32,
 }
 
 /// SSH 本地端口转发隧道配置（用于 VNC-over-SSH）。
@@ -54,6 +73,14 @@ impl TunnelSpec {
             local_bind: format!("127.0.0.1:{local_port}"),
             remote_host: "127.0.0.1".into(),
             remote_port: 5900,
+        }
+    }
+
+    pub fn rdp_default(local_port: u16) -> Self {
+        Self {
+            local_bind: format!("127.0.0.1:{local_port}"),
+            remote_host: "127.0.0.1".into(),
+            remote_port: 3389,
         }
     }
 }
@@ -85,7 +112,7 @@ impl SshSession {
         &self.config
     }
 
-    pub fn resize_pty(&mut self, cols: u16, rows: u16) -> Result<()> {
+    pub fn resize_pty(&mut self, cols: u16, rows: u16) -> Result<PtyResize> {
         if cols == 0 || rows == 0 {
             return Err(CoreError::Protocol(
                 "PTY dimensions must be non-zero".into(),
@@ -93,11 +120,34 @@ impl SshSession {
         }
         self.config.cols = cols;
         self.config.rows = rows;
+        Ok(PtyResize {
+            cols,
+            rows,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+    }
+
+    /// 注册本地端口转发隧道，拒绝重复的 `local_bind`。
+    pub fn register_tunnel(&mut self, tunnel: TunnelSpec) -> Result<()> {
+        if self
+            .tunnels
+            .iter()
+            .any(|t| t.local_bind == tunnel.local_bind)
+        {
+            return Err(CoreError::Protocol(format!(
+                "duplicate tunnel local_bind: {}",
+                tunnel.local_bind
+            )));
+        }
+        self.tunnels.push(tunnel);
         Ok(())
     }
 
-    pub fn register_tunnel(&mut self, tunnel: TunnelSpec) {
-        self.tunnels.push(tunnel);
+    pub fn remove_tunnel(&mut self, local_bind: &str) -> bool {
+        let before = self.tunnels.len();
+        self.tunnels.retain(|t| t.local_bind != local_bind);
+        self.tunnels.len() != before
     }
 
     pub fn tunnels(&self) -> &[TunnelSpec] {
@@ -118,7 +168,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ssh_session_builds_russh_config_and_tracks_tunnel() {
+    fn ssh_session_builds_russh_config_and_manages_tunnels() {
         let mut s = SshSession::new(SshConfig::default_terminal("192.168.1.30", "dev"));
         let rcfg = s.config().to_russh_config();
         assert_eq!(
@@ -126,12 +176,17 @@ mod tests {
             Some(std::time::Duration::from_secs(15))
         );
 
-        s.resize_pty(100, 30).unwrap();
+        let resize = s.resize_pty(100, 30).unwrap();
+        assert_eq!((resize.cols, resize.rows), (100, 30));
         assert_eq!((s.config().cols, s.config().rows), (100, 30));
 
-        s.register_tunnel(TunnelSpec::vnc_default(15900));
+        s.register_tunnel(TunnelSpec::vnc_default(15900)).unwrap();
+        assert!(s.register_tunnel(TunnelSpec::vnc_default(15900)).is_err());
+        s.register_tunnel(TunnelSpec::rdp_default(13389)).unwrap();
+        assert_eq!(s.tunnels().len(), 2);
+        assert!(s.remove_tunnel("127.0.0.1:15900"));
+        assert!(!s.remove_tunnel("127.0.0.1:15900"));
         assert_eq!(s.tunnels().len(), 1);
-        assert_eq!(s.tunnels()[0].remote_port, 5900);
         assert!(s.resize_pty(0, 30).is_err());
     }
 }

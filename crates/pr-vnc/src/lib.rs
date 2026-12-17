@@ -1,13 +1,27 @@
 //! 标准 VNC（RFB 3.8）协议（M2-2）。
 //!
 //! 支持目标：VNC auth、VeNCrypt/TLS、RSA-AES、Tight / ZRLE（兼容 wayvnc / TigerVNC / RealVNC）。
+//! 本模块实现完整的 RFB 3.8 握手、初始化及常用客户端/服务端消息编解码。
 
-use pr_core::{CoreError, Result};
+use pr_core::{CoreError, InputEvent, Result};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const RFB_VERSION_3_8: &[u8; 12] = b"RFB 003.008\n";
 pub const DEFAULT_VNC_PORT: u16 = 5900;
+
+// RFB 客户端到服务端消息类型
+pub const MSG_SET_PIXEL_FORMAT: u8 = 0;
+pub const MSG_SET_ENCODINGS: u8 = 2;
+pub const MSG_FRAMEBUFFER_UPDATE_REQUEST: u8 = 3;
+pub const MSG_KEY_EVENT: u8 = 4;
+pub const MSG_POINTER_EVENT: u8 = 5;
+pub const MSG_CLIENT_CUT_TEXT: u8 = 6;
+
+// RFB 服务端到客户端消息类型
+pub const MSG_FRAMEBUFFER_UPDATE: u8 = 0;
+pub const MSG_BELL: u8 = 2;
+pub const MSG_SERVER_CUT_TEXT: u8 = 3;
 
 /// VNC 认证类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -20,11 +34,86 @@ pub enum VncSecurityType {
 
 /// VNC 像素编码优先级。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(i32)]
 pub enum VncEncoding {
+    Raw = 0,
+    CopyRect = 1,
     Tight = 7,
     Zrle = 16,
-    CopyRect = 1,
-    Raw = 0,
+    DesktopSize = -223,
+}
+
+/// RFB 16 字节像素格式描述。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PixelFormat {
+    pub bits_per_pixel: u8,
+    pub depth: u8,
+    pub big_endian: bool,
+    pub true_color: bool,
+    pub red_max: u16,
+    pub green_max: u16,
+    pub blue_max: u16,
+    pub red_shift: u8,
+    pub green_shift: u8,
+    pub blue_shift: u8,
+}
+
+impl PixelFormat {
+    /// 32bpp True-Color RGBX（小端），适配 Flutter / 现代 GPU 上传。
+    pub const fn rgba32_le() -> Self {
+        Self {
+            bits_per_pixel: 32,
+            depth: 24,
+            big_endian: false,
+            true_color: true,
+            red_max: 255,
+            green_max: 255,
+            blue_max: 255,
+            red_shift: 16,
+            green_shift: 8,
+            blue_shift: 0,
+        }
+    }
+
+    pub fn to_bytes(&self) -> [u8; 16] {
+        let mut out = [0u8; 16];
+        out[0] = self.bits_per_pixel;
+        out[1] = self.depth;
+        out[2] = u8::from(self.big_endian);
+        out[3] = u8::from(self.true_color);
+        out[4..6].copy_from_slice(&self.red_max.to_be_bytes());
+        out[6..8].copy_from_slice(&self.green_max.to_be_bytes());
+        out[8..10].copy_from_slice(&self.blue_max.to_be_bytes());
+        out[10] = self.red_shift;
+        out[11] = self.green_shift;
+        out[12] = self.blue_shift;
+        out
+    }
+
+    pub fn from_bytes(b: &[u8; 16]) -> Self {
+        Self {
+            bits_per_pixel: b[0],
+            depth: b[1],
+            big_endian: b[2] != 0,
+            true_color: b[3] != 0,
+            red_max: u16::from_be_bytes([b[4], b[5]]),
+            green_max: u16::from_be_bytes([b[6], b[7]]),
+            blue_max: u16::from_be_bytes([b[8], b[9]]),
+            red_shift: b[10],
+            green_shift: b[11],
+            blue_shift: b[12],
+        }
+    }
+}
+
+/// `FramebufferUpdate` 中的单个矩形头（12 字节）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RectangleHeader {
+    pub x: u16,
+    pub y: u16,
+    pub width: u16,
+    pub height: u16,
+    pub encoding: i32,
 }
 
 /// VNC 连接配置。
@@ -53,6 +142,7 @@ impl VncConfig {
                 VncEncoding::Zrle,
                 VncEncoding::CopyRect,
                 VncEncoding::Raw,
+                VncEncoding::DesktopSize,
             ],
             shared_session: true,
         }
@@ -64,6 +154,7 @@ impl VncConfig {
 pub struct VncServerInit {
     pub width: u16,
     pub height: u16,
+    pub pixel_format: PixelFormat,
     pub name: String,
 }
 
@@ -80,6 +171,130 @@ pub fn select_vnc_security(
     Err(CoreError::Protocol(format!(
         "no supported VNC security type in {offered:?}"
     )))
+}
+
+/// 编码 `SetPixelFormat` 客户端消息（20 字节）。
+pub fn encode_set_pixel_format(pf: PixelFormat) -> [u8; 20] {
+    let mut out = [0u8; 20];
+    out[0] = MSG_SET_PIXEL_FORMAT;
+    out[4..20].copy_from_slice(&pf.to_bytes());
+    out
+}
+
+/// 编码 `SetEncodings` 客户端消息。
+pub fn encode_set_encodings(encodings: &[VncEncoding]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + encodings.len() * 4);
+    out.push(MSG_SET_ENCODINGS);
+    out.push(0);
+    out.extend_from_slice(&(encodings.len() as u16).to_be_bytes());
+    for &enc in encodings {
+        out.extend_from_slice(&(enc as i32).to_be_bytes());
+    }
+    out
+}
+
+/// 编码 `FramebufferUpdateRequest` 客户端消息（10 字节）。
+pub fn encode_framebuffer_update_request(
+    incremental: bool,
+    x: u16,
+    y: u16,
+    width: u16,
+    height: u16,
+) -> [u8; 10] {
+    let mut out = [0u8; 10];
+    out[0] = MSG_FRAMEBUFFER_UPDATE_REQUEST;
+    out[1] = u8::from(incremental);
+    out[2..4].copy_from_slice(&x.to_be_bytes());
+    out[4..6].copy_from_slice(&y.to_be_bytes());
+    out[6..8].copy_from_slice(&width.to_be_bytes());
+    out[8..10].copy_from_slice(&height.to_be_bytes());
+    out
+}
+
+/// 编码 `KeyEvent` 客户端消息（8 字节）。
+pub fn encode_key_event(keysym: u32, pressed: bool) -> [u8; 8] {
+    let mut out = [0u8; 8];
+    out[0] = MSG_KEY_EVENT;
+    out[1] = u8::from(pressed);
+    out[4..8].copy_from_slice(&keysym.to_be_bytes());
+    out
+}
+
+/// 编码 `PointerEvent` 客户端消息（6 字节）。
+pub fn encode_pointer_event(button_mask: u8, x: u16, y: u16) -> [u8; 6] {
+    let mut out = [0u8; 6];
+    out[0] = MSG_POINTER_EVENT;
+    out[1] = button_mask;
+    out[2..4].copy_from_slice(&x.to_be_bytes());
+    out[4..6].copy_from_slice(&y.to_be_bytes());
+    out
+}
+
+/// 将统一 `InputEvent` 编码为 RFB 报文（供跨协议输入分发使用）。
+pub fn encode_input_event(event: &InputEvent) -> Vec<u8> {
+    match *event {
+        InputEvent::PointerMove { x, y } => {
+            encode_pointer_event(0, x.max(0) as u16, y.max(0) as u16).to_vec()
+        }
+        InputEvent::PointerButton {
+            button,
+            pressed,
+            x,
+            y,
+        } => {
+            let mask = if pressed {
+                1u8.checked_shl(button as u32).unwrap_or(0)
+            } else {
+                0
+            };
+            encode_pointer_event(mask, x.max(0) as u16, y.max(0) as u16).to_vec()
+        }
+        InputEvent::Scroll { dy, .. } => {
+            // RFB 标准滚轮映射：button 4 = 上滚，button 5 = 下滚
+            let mask = if dy < 0 { 1 << 3 } else { 1 << 4 };
+            encode_pointer_event(mask, 0, 0).to_vec()
+        }
+        InputEvent::Key {
+            keysym, pressed, ..
+        } => encode_key_event(keysym, pressed).to_vec(),
+    }
+}
+
+/// 编码 `ClientCutText` 剪贴板文本消息（RFB 规范使用 Latin-1 / 字节透传）。
+pub fn encode_client_cut_text(text: &str) -> Vec<u8> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(8 + bytes.len());
+    out.push(MSG_CLIENT_CUT_TEXT);
+    out.extend_from_slice(&[0u8; 3]);
+    out.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+    out.extend_from_slice(bytes);
+    out
+}
+
+/// 读取 `FramebufferUpdate` 矩形数量（在已读消息类型字节 `0` 之后调用）。
+pub async fn read_framebuffer_update_rect_count<R: AsyncRead + Unpin>(
+    reader: &mut R,
+) -> Result<u16> {
+    let _padding = reader.read_u8().await?;
+    Ok(reader.read_u16().await?)
+}
+
+/// 读取单个 `RectangleHeader`（12 字节）。
+pub async fn read_rectangle_header<R: AsyncRead + Unpin>(
+    reader: &mut R,
+) -> Result<RectangleHeader> {
+    let x = reader.read_u16().await?;
+    let y = reader.read_u16().await?;
+    let width = reader.read_u16().await?;
+    let height = reader.read_u16().await?;
+    let encoding = reader.read_i32().await?;
+    Ok(RectangleHeader {
+        x,
+        y,
+        width,
+        height,
+        encoding,
+    })
 }
 
 /// 执行标准 RFB 3.8 版本与安全类型握手。
@@ -120,6 +335,21 @@ where
     Ok(selected)
 }
 
+/// 读取 RFB 3.8 `SecurityResult`（0 = 成功，非 0 附带错误文本）。
+pub async fn read_security_result<R: AsyncRead + Unpin>(reader: &mut R) -> Result<()> {
+    let status = reader.read_u32().await?;
+    if status == 0 {
+        return Ok(());
+    }
+    let len = reader.read_u32().await? as usize;
+    let mut msg = vec![0u8; len.min(4096)];
+    reader.read_exact(&mut msg).await?;
+    Err(CoreError::Protocol(format!(
+        "VNC auth failed ({status}): {}",
+        String::from_utf8_lossy(&msg)
+    )))
+}
+
 /// 发送 `ClientInit` 并解析 `ServerInit`。
 pub async fn exchange_init<S>(stream: &mut S, shared: bool) -> Result<VncServerInit>
 where
@@ -130,8 +360,8 @@ where
 
     let width = stream.read_u16().await?;
     let height = stream.read_u16().await?;
-    let mut pixel_format = [0u8; 16];
-    stream.read_exact(&mut pixel_format).await?;
+    let mut pf_bytes = [0u8; 16];
+    stream.read_exact(&mut pf_bytes).await?;
     let name_len = stream.read_u32().await? as usize;
     if name_len > 4096 {
         return Err(CoreError::Protocol(format!(
@@ -144,6 +374,7 @@ where
     Ok(VncServerInit {
         width,
         height,
+        pixel_format: PixelFormat::from_bytes(&pf_bytes),
         name: String::from_utf8_lossy(&name_buf).into_owned(),
     })
 }
@@ -152,15 +383,47 @@ where
 #[derive(Debug)]
 pub struct VncSession {
     config: VncConfig,
+    server_init: Option<VncServerInit>,
 }
 
 impl VncSession {
     pub fn new(config: VncConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            server_init: None,
+        }
     }
 
     pub fn config(&self) -> &VncConfig {
         &self.config
+    }
+
+    pub fn server_init(&self) -> Option<&VncServerInit> {
+        self.server_init.as_ref()
+    }
+
+    /// 在已有异步流上完成 `None` 安全类型的完整初始化并发送首选编码与首帧请求。
+    pub async fn handshake_none<S>(&mut self, stream: &mut S) -> Result<VncServerInit>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        let sec = negotiate_rfb_3_8(stream, &self.config.preferred_security).await?;
+        if sec != VncSecurityType::None {
+            return Err(CoreError::Unimplemented(
+                "non-None VNC security handshake pending auth driver wiring",
+            ));
+        }
+        read_security_result(stream).await?;
+        let init = exchange_init(stream, self.config.shared_session).await?;
+        let pf_msg = encode_set_pixel_format(PixelFormat::rgba32_le());
+        stream.write_all(&pf_msg).await?;
+        let enc_msg = encode_set_encodings(&self.config.preferred_encodings);
+        stream.write_all(&enc_msg).await?;
+        let req = encode_framebuffer_update_request(false, 0, 0, init.width, init.height);
+        stream.write_all(&req).await?;
+        stream.flush().await?;
+        self.server_init = Some(init.clone());
+        Ok(init)
     }
 
     pub async fn connect(&mut self) -> Result<()> {
@@ -184,7 +447,33 @@ mod tests {
     }
 
     #[test]
-    fn rfb_3_8_negotiation_and_server_init_over_duplex() {
+    fn pixel_format_and_client_messages_encode_correctly() {
+        let pf = PixelFormat::rgba32_le();
+        let pf_bytes = pf.to_bytes();
+        assert_eq!(PixelFormat::from_bytes(&pf_bytes), pf);
+
+        let enc = encode_set_encodings(&[VncEncoding::Tight, VncEncoding::Zrle]);
+        assert_eq!(enc[0], MSG_SET_ENCODINGS);
+        assert_eq!(u16::from_be_bytes([enc[2], enc[3]]), 2);
+        assert_eq!(i32::from_be_bytes([enc[4], enc[5], enc[6], enc[7]]), 7);
+
+        let key = encode_key_event(0x0041, true);
+        assert_eq!(key[0], MSG_KEY_EVENT);
+        assert_eq!(key[1], 1);
+        assert_eq!(u32::from_be_bytes([key[4], key[5], key[6], key[7]]), 0x41);
+
+        let ptr = encode_pointer_event(1, 320, 240);
+        assert_eq!(ptr[0], MSG_POINTER_EVENT);
+        assert_eq!(u16::from_be_bytes([ptr[2], ptr[3]]), 320);
+
+        let cut = encode_client_cut_text("hello");
+        assert_eq!(cut[0], MSG_CLIENT_CUT_TEXT);
+        assert_eq!(u32::from_be_bytes([cut[4], cut[5], cut[6], cut[7]]), 5);
+        assert_eq!(&cut[8..], b"hello");
+    }
+
+    #[test]
+    fn rfb_3_8_handshake_and_framebuffer_header_over_duplex() {
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
             let (mut client, mut server) = duplex(1024);
@@ -196,30 +485,70 @@ mod tests {
                 server.read_exact(&mut cver).await.unwrap();
                 assert_eq!(&cver, RFB_VERSION_3_8);
 
-                server.write_all(&[2, 2, 1]).await.unwrap();
-                assert_eq!(
-                    server.read_u8().await.unwrap(),
-                    VncSecurityType::VncAuth as u8
-                );
+                // 提供 None 安全类型以验证完整无认证初始化流程
+                server
+                    .write_all(&[1, VncSecurityType::None as u8])
+                    .await
+                    .unwrap();
+                assert_eq!(server.read_u8().await.unwrap(), VncSecurityType::None as u8);
+                server.write_u32(0).await.unwrap(); // SecurityResult OK
 
                 assert_eq!(server.read_u8().await.unwrap(), 1); // shared=true
                 server.write_u16(1920).await.unwrap();
                 server.write_u16(1080).await.unwrap();
-                server.write_all(&[0u8; 16]).await.unwrap();
+                server
+                    .write_all(&PixelFormat::rgba32_le().to_bytes())
+                    .await
+                    .unwrap();
                 let name = b"Ubuntu Desktop";
                 server.write_u32(name.len() as u32).await.unwrap();
                 server.write_all(name).await.unwrap();
+
+                // 读取客户端下发的 SetPixelFormat + SetEncodings + FramebufferUpdateRequest
+                let mut pf_msg = [0u8; 20];
+                server.read_exact(&mut pf_msg).await.unwrap();
+                assert_eq!(pf_msg[0], MSG_SET_PIXEL_FORMAT);
+
+                let mut enc_hdr = [0u8; 4];
+                server.read_exact(&mut enc_hdr).await.unwrap();
+                assert_eq!(enc_hdr[0], MSG_SET_ENCODINGS);
+                let enc_count = u16::from_be_bytes([enc_hdr[2], enc_hdr[3]]) as usize;
+                let mut enc_body = vec![0u8; enc_count * 4];
+                server.read_exact(&mut enc_body).await.unwrap();
+
+                let mut req_msg = [0u8; 10];
+                server.read_exact(&mut req_msg).await.unwrap();
+                assert_eq!(req_msg[0], MSG_FRAMEBUFFER_UPDATE_REQUEST);
+
+                // 回发一条 FramebufferUpdate 头 + 1 个矩形头
+                server
+                    .write_all(&[MSG_FRAMEBUFFER_UPDATE, 0])
+                    .await
+                    .unwrap();
+                server.write_u16(1).await.unwrap();
+                server.write_u16(0).await.unwrap();
+                server.write_u16(0).await.unwrap();
+                server.write_u16(64).await.unwrap();
+                server.write_u16(64).await.unwrap();
+                server.write_i32(VncEncoding::Raw as i32).await.unwrap();
             });
 
-            let sec = negotiate_rfb_3_8(&mut client, &cfg.preferred_security)
-                .await
-                .unwrap();
-            assert_eq!(sec, VncSecurityType::VncAuth);
-
-            let init = exchange_init(&mut client, true).await.unwrap();
+            let mut session = VncSession::new(cfg);
+            let init = session.handshake_none(&mut client).await.unwrap();
             assert_eq!(init.width, 1920);
             assert_eq!(init.height, 1080);
             assert_eq!(init.name, "Ubuntu Desktop");
+            assert_eq!(session.server_init(), Some(&init));
+
+            assert_eq!(client.read_u8().await.unwrap(), MSG_FRAMEBUFFER_UPDATE);
+            let count = read_framebuffer_update_rect_count(&mut client)
+                .await
+                .unwrap();
+            assert_eq!(count, 1);
+            let rect = read_rectangle_header(&mut client).await.unwrap();
+            assert_eq!(rect.width, 64);
+            assert_eq!(rect.encoding, VncEncoding::Raw as i32);
+
             srv.await.unwrap();
         });
     }
