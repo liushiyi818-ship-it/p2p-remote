@@ -177,6 +177,9 @@ mod tests {
                 let mut preamble = [0u8; 2];
                 server_io.read_exact(&mut preamble).await.unwrap();
                 assert_eq!(preamble, [0x00, 0x02]);
+                // Keep server half open until client finishes sending sealed frames
+                let mut sink = Vec::new();
+                let _ = server_io.read_to_end(&mut sink).await;
             });
 
             let mut session =
@@ -206,6 +209,7 @@ mod tests {
             assert_eq!(sealed_frames.len(), 3);
             assert_eq!(session.phase(), SessionPhase::StreamingConfigured);
 
+            drop(client_io);
             server.await.unwrap();
         });
     }

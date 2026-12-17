@@ -37,6 +37,9 @@ fn end_to_end_m0_offline_pipeline() {
             let mut preamble = [0u8; 2];
             server_io.read_exact(&mut preamble).await.unwrap();
             assert_eq!(preamble, [0x00, 0x02]);
+            // Keep server half open until client finishes sending sealed frames
+            let mut sink = Vec::new();
+            let _ = server_io.read_to_end(&mut sink).await;
         });
 
         // 1. Handshake
@@ -131,6 +134,7 @@ fn end_to_end_m0_offline_pipeline() {
         let enc_ev = cipher.encode_event(&ev);
         assert!(cipher.decrypt_frame(&enc_ev).is_ok());
 
+        drop(client_io);
         server_task.await.unwrap();
     });
 }
