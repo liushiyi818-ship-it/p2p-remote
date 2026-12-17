@@ -1,10 +1,12 @@
-//! RDP 协议包装骨架（M2-1，基于 IronRDP / Apache-2.0）。
+//! RDP 协议包装（M2-1，基于 IronRDP 0.18 / MIT OR Apache-2.0）。
 //!
 //! 目标能力：
 //! - NLA / CredSSP 认证
 //! - EGFX（H.264 / AVC420 图形管线）
 //! - 动态分辨率、剪贴板、音频回传
 
+pub use ironrdp;
+use ironrdp::pdu::nego::{ConnectionRequest, RequestFlags, SecurityProtocol};
 use pr_core::{CoreError, Result, VideoCodec};
 use serde::{Deserialize, Serialize};
 
@@ -46,6 +48,22 @@ impl RdpConfig {
     pub fn negotiated_codec(&self) -> VideoCodec {
         VideoCodec::H264
     }
+
+    /// 生成真实 IronRDP X.224 Connection Request PDU。
+    pub fn build_connection_request(&self) -> ConnectionRequest {
+        let mut protocol = SecurityProtocol::SSL;
+        if self.enable_nla {
+            protocol |= SecurityProtocol::HYBRID;
+        }
+        ConnectionRequest {
+            nego_data: Some(ironrdp::pdu::nego::NegoRequestData::cookie(
+                self.username.clone(),
+            )),
+            flags: RequestFlags::empty(),
+            protocol,
+            correlation_info: None,
+        }
+    }
 }
 
 /// RDP 客户端会话骨架。
@@ -83,10 +101,10 @@ impl RdpSession {
         Ok(())
     }
 
-    /// 预留真实 IronRDP 连接入口。
+    /// 预留真实 IronRDP TCP/TLS/NLA 连接入口。
     pub async fn connect(&mut self) -> Result<()> {
         Err(CoreError::Unimplemented(
-            "IronRDP live session pending M2-1 dependency wiring",
+            "IronRDP live TCP/TLS/NLA transport pending M2-1 connector wiring",
         ))
     }
 }
@@ -96,11 +114,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_win11_config_enables_nla_and_egfx() {
+    fn default_win11_config_builds_ironrdp_connection_request() {
         let cfg = RdpConfig::win11_default("192.168.1.20", "alice");
         assert_eq!(cfg.port, 3389);
         assert!(cfg.enable_nla);
         assert!(cfg.enable_egfx_h264);
+
+        let req = cfg.build_connection_request();
+        assert!(req.protocol.contains(SecurityProtocol::HYBRID));
+        assert!(req.protocol.contains(SecurityProtocol::SSL));
 
         let mut session = RdpSession::new(cfg);
         session.resize(2560, 1440).unwrap();
