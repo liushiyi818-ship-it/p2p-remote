@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../bridge/pr_ffi_api.dart';
 import '../models/device.dart';
 import 'session_page.dart';
+import 'ssh_terminal_page.dart';
 
 /// 设备库主页：支持协议筛选、局域网 mDNS 扫描、手动添加/删除设备。
 class DeviceListPage extends StatefulWidget {
@@ -170,7 +171,9 @@ class _DeviceListPageState extends State<DeviceListPage> {
   void _openSession(RemoteDevice device) {
     Navigator.of(context).push(
       MaterialPageRoute<void>(
-        builder: (_) => SessionPage(device: device, bridge: widget.bridge),
+        builder: (_) => device.protocol == ProtocolKind.ssh
+            ? SshTerminalPage(device: device)
+            : SessionPage(device: device, bridge: widget.bridge),
       ),
     );
   }

@@ -3,6 +3,10 @@
 //! 支持目标：VNC auth、VeNCrypt/TLS、RSA-AES、Tight / ZRLE（兼容 wayvnc / TigerVNC / RealVNC）。
 //! 本模块实现完整的 RFB 3.8 握手、初始化及常用客户端/服务端消息编解码。
 
+pub mod framebuffer;
+
+pub use framebuffer::Framebuffer;
+
 use pr_core::{CoreError, InputEvent, Result};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
