@@ -9,12 +9,14 @@
 //! - M0-7/M0-8: [`display`] `0x1d` SetDisplayConfiguration、`0x09` AutoFBU、`0x450/0x451` 元数据解析
 //! - M0-9: [`media_offer`] `0x1c` MediaStreamOptions（默认 H.264 payload 123，`tilesPerFrame=1`）
 //! - M0-13: [`input`] `0x17` AES-ECB 加密键鼠事件与窗口坐标映射
+//! - M1-2: [`capability`] 解码能力探测与自动回退 H.264 逻辑
 //! - M1-5: [`clipboard`] 双向剪贴板（`0x14`/`0x0b`/`0x06`）
 //! - M1-7: [`keyboard`] 修饰键状态与 `0x1a` 输入法源同步
 //! - M1-8: [`reconnect`] 断线指数退避重连、心跳超时与粘键清理
 //! - [`session`]: M0 端到端会话状态机编排
 
 pub mod auth;
+pub mod capability;
 pub mod clipboard;
 pub mod display;
 pub mod handshake;
@@ -31,6 +33,7 @@ pub use auth::{
     derive_wrap_key, frame_rsa1_envelope, parse_rsa1_envelope, Srp6aClient, Srp6aParams,
     Srp6aSessionProof,
 };
+pub use capability::{select_offer_from_caps, VideoDecodeSupport, RTP_PAYLOAD_HEVC};
 pub use clipboard::{
     build_client_cut_text, build_clipboard_notify_pull, build_clipboard_pull_request,
     parse_client_cut_text,
