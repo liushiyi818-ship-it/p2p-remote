@@ -9,7 +9,10 @@ use anyhow::{bail, Context};
 use clap::Parser;
 
 #[derive(Debug, Parser)]
-#[command(name = "pr-pcap", about = "离线解析/解密 Apple 屏幕共享记录层 pcap 工具 (M0-14)")]
+#[command(
+    name = "pr-pcap",
+    about = "离线解析/解密 Apple 屏幕共享记录层 pcap 工具 (M0-14)"
+)]
 struct Args {
     /// pcap 文件路径（支持经典 libpcap 小端/大端格式）
     input: PathBuf,

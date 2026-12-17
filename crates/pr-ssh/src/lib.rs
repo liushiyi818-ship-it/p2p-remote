@@ -76,7 +76,9 @@ impl SshSession {
 
     pub fn resize_pty(&mut self, cols: u16, rows: u16) -> Result<()> {
         if cols == 0 || rows == 0 {
-            return Err(CoreError::Protocol("PTY dimensions must be non-zero".into()));
+            return Err(CoreError::Protocol(
+                "PTY dimensions must be non-zero".into(),
+            ));
         }
         self.config.cols = cols;
         self.config.rows = rows;

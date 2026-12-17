@@ -35,7 +35,8 @@ impl CoordinateMapper {
         let clamped_x = x.clamp(0, self.local_width as i32 - 1) as u64;
         let clamped_y = y.clamp(0, self.local_height as i32 - 1) as u64;
 
-        let rx = (clamped_x * (self.remote_width as u64 - 1)) / (self.local_width as u64 - 1).max(1);
+        let rx =
+            (clamped_x * (self.remote_width as u64 - 1)) / (self.local_width as u64 - 1).max(1);
         let ry =
             (clamped_y * (self.remote_height as u64 - 1)) / (self.local_height as u64 - 1).max(1);
         (rx as u16, ry as u16)
@@ -113,7 +114,9 @@ impl InputCipher {
     /// 解密 `0x17` 报文并返回原始 16 字节明文块（供单测与 pcap 工具校验）。
     pub fn decrypt_frame(&self, frame: &[u8]) -> Result<[u8; AES_BLOCK_SIZE]> {
         if frame.len() != 1 + AES_BLOCK_SIZE || frame[0] != MSG_ENCRYPTED_INPUT {
-            return Err(CoreError::Protocol("invalid 0x17 encrypted input frame".into()));
+            return Err(CoreError::Protocol(
+                "invalid 0x17 encrypted input frame".into(),
+            ));
         }
         let mut block = [0u8; AES_BLOCK_SIZE];
         block.copy_from_slice(&frame[1..]);

@@ -53,12 +53,18 @@ mod tests {
         let pli = build_pli(0x1111_2222, 0x3333_4444);
         assert_eq!(pli[0], 0x81);
         assert_eq!(pli[1], RTCP_PT_PSFB);
-        assert_eq!(u32::from_be_bytes(pli[8..12].try_into().unwrap()), 0x3333_4444);
+        assert_eq!(
+            u32::from_be_bytes(pli[8..12].try_into().unwrap()),
+            0x3333_4444
+        );
 
         let fir = build_fir(0x1111_2222, 0x3333_4444, 7);
         assert_eq!(fir[0], 0x84);
         assert_eq!(fir[1], RTCP_PT_PSFB);
-        assert_eq!(u32::from_be_bytes(fir[12..16].try_into().unwrap()), 0x3333_4444);
+        assert_eq!(
+            u32::from_be_bytes(fir[12..16].try_into().unwrap()),
+            0x3333_4444
+        );
         assert_eq!(fir[16], 7);
     }
 }

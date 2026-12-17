@@ -103,6 +103,9 @@ mod tests {
         let dec = D3d11Decoder::new(D3d11DecoderConfig::default());
         assert!(dec.capabilities().h264_420);
         assert!(!dec.capabilities().hevc_444);
-        assert_eq!(recommended_windows_codec(dec.capabilities()), VideoCodec::H264);
+        assert_eq!(
+            recommended_windows_codec(dec.capabilities()),
+            VideoCodec::H264
+        );
     }
 }

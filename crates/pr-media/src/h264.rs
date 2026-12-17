@@ -60,7 +60,9 @@ pub fn parse_avcc(data: &[u8]) -> Result<AvccParameterSets> {
     }
 
     if pos >= data.len() {
-        return Err(CoreError::Protocol("avcC numOfPictureParameterSets missing".into()));
+        return Err(CoreError::Protocol(
+            "avcC numOfPictureParameterSets missing".into(),
+        ));
     }
     let num_pps = data[pos] as usize;
     pos += 1;
@@ -131,7 +133,9 @@ impl H264Depacketizer {
             // 28: FU-A fragmented unit
             28 => {
                 if payload.len() < 2 {
-                    return Err(CoreError::Protocol("FU-A payload shorter than 2 bytes".into()));
+                    return Err(CoreError::Protocol(
+                        "FU-A payload shorter than 2 bytes".into(),
+                    ));
                 }
                 let fu_header = payload[1];
                 let start = (fu_header & 0x80) != 0;
@@ -184,7 +188,10 @@ mod tests {
         assert!(dep.push_rtp_payload(&p2).unwrap().is_none());
         let nalu = dep.push_rtp_payload(&p3).unwrap().unwrap();
         // Reconstructed header = 0x60 | 0x05 = 0x65
-        assert_eq!(nalu, vec![0x00, 0x00, 0x00, 0x01, 0x65, 0xaa, 0xbb, 0xcc, 0xdd, 0xee]);
+        assert_eq!(
+            nalu,
+            vec![0x00, 0x00, 0x00, 0x01, 0x65, 0xaa, 0xbb, 0xcc, 0xdd, 0xee]
+        );
     }
 
     #[test]

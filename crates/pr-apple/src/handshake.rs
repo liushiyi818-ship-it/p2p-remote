@@ -29,7 +29,10 @@ pub struct RfbVersion {
 }
 
 impl RfbVersion {
-    pub const APPLE_HIGH_PERF: Self = Self { major: 3, minor: 889 };
+    pub const APPLE_HIGH_PERF: Self = Self {
+        major: 3,
+        minor: 889,
+    };
     pub const RFB_3_8: Self = Self { major: 3, minor: 8 };
 
     pub fn is_apple_extended(self) -> bool {
@@ -213,9 +216,9 @@ pub async fn read_security_result<R: AsyncRead + Unpin>(reader: &mut R) -> Resul
     if status == 0 {
         Ok(())
     } else {
-        let reason = read_reason_string(reader).await.unwrap_or_else(|_| {
-            format!("authentication failed with status code {status}")
-        });
+        let reason = read_reason_string(reader)
+            .await
+            .unwrap_or_else(|_| format!("authentication failed with status code {status}"));
         Err(CoreError::Auth(format!(
             "SecurityResult={status}: {reason}"
         )))

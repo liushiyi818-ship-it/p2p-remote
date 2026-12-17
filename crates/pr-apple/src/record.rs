@@ -124,7 +124,13 @@ impl RecordLayer {
     }
 
     /// 响应服务端 `0x44f` 重新密钥，切换收发密钥并重置序号。
-    pub fn rekey(&mut self, new_tx_key: [u8; 16], new_tx_iv: [u8; 16], new_rx_key: [u8; 16], new_rx_iv: [u8; 16]) {
+    pub fn rekey(
+        &mut self,
+        new_tx_key: [u8; 16],
+        new_tx_iv: [u8; 16],
+        new_rx_key: [u8; 16],
+        new_rx_iv: [u8; 16],
+    ) {
         self.tx = CbcStreamState::new(new_tx_key, new_tx_iv);
         self.rx = CbcStreamState::new(new_rx_key, new_rx_iv);
     }

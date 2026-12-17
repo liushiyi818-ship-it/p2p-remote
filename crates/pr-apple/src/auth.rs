@@ -142,7 +142,9 @@ impl Srp6aClient {
 
         // 安全检查：B mod N != 0
         if (b_pub % n) == BigUint::from(0u8) {
-            return Err(CoreError::Auth("SRP-6a aborted: server B mod N == 0".into()));
+            return Err(CoreError::Auth(
+                "SRP-6a aborted: server B mod N == 0".into(),
+            ));
         }
 
         let u = compute_u(&self.a_pub, b_pub, n_len)?;
@@ -169,15 +171,7 @@ impl Srp6aClient {
         let session_key_k = Sha512::digest(&s_pad).to_vec();
         let wrap_key = derive_wrap_key(&session_key_k);
 
-        let m1 = compute_m1(
-            n,
-            g,
-            username,
-            salt,
-            &self.a_pub,
-            b_pub,
-            &session_key_k,
-        )?;
+        let m1 = compute_m1(n, g, username, salt, &self.a_pub, b_pub, &session_key_k)?;
         let expected_m2 = compute_m2(&self.a_pub, &m1, &session_key_k, n_len)?;
 
         Ok(Srp6aSessionProof {

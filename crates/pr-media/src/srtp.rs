@@ -27,11 +27,15 @@ pub struct RtpHeader {
 /// 解析 RTP 头部（支持 CSRC 列表与 RTP header extension）。
 pub fn parse_rtp_header(packet: &[u8]) -> Result<RtpHeader> {
     if packet.len() < RTP_HEADER_MIN_LEN {
-        return Err(CoreError::Protocol("RTP packet shorter than 12 bytes".into()));
+        return Err(CoreError::Protocol(
+            "RTP packet shorter than 12 bytes".into(),
+        ));
     }
     let version = packet[0] >> 6;
     if version != 2 {
-        return Err(CoreError::Protocol(format!("unsupported RTP version: {version}")));
+        return Err(CoreError::Protocol(format!(
+            "unsupported RTP version: {version}"
+        )));
     }
     let has_ext = (packet[0] & 0x10) != 0;
     let csrc_count = (packet[0] & 0x0f) as usize;
@@ -49,10 +53,13 @@ pub fn parse_rtp_header(packet: &[u8]) -> Result<RtpHeader> {
         if packet.len() < header_len + 4 {
             return Err(CoreError::Protocol("RTP extension header truncated".into()));
         }
-        let ext_words = u16::from_be_bytes([packet[header_len + 2], packet[header_len + 3]]) as usize;
+        let ext_words =
+            u16::from_be_bytes([packet[header_len + 2], packet[header_len + 3]]) as usize;
         header_len += 4 + ext_words * 4;
         if packet.len() < header_len {
-            return Err(CoreError::Protocol("RTP extension payload truncated".into()));
+            return Err(CoreError::Protocol(
+                "RTP extension payload truncated".into(),
+            ));
         }
     }
 
@@ -95,7 +102,10 @@ impl SsrcState {
 
     fn update(&mut self, seq: u16, packet_index: u64) {
         let new_roc = (packet_index >> 16) as u32;
-        if self.highest_seq.is_none() || new_roc > self.roc || (new_roc == self.roc && Some(seq) > self.highest_seq) {
+        if self.highest_seq.is_none()
+            || new_roc > self.roc
+            || (new_roc == self.roc && Some(seq) > self.highest_seq)
+        {
             self.roc = new_roc;
             self.highest_seq = Some(seq);
         }
@@ -136,7 +146,7 @@ impl SrtpDecryptor {
         let roc = (packet_index >> 16) as u32;
 
         // 校验 HMAC-SHA1-80(auth_portion || ROC_be32)
-        let mut mac = HmacSha1::new_from_slice(&self.auth_key)
+        let mut mac = <HmacSha1 as Mac>::new_from_slice(&self.auth_key)
             .map_err(|e| CoreError::Protocol(format!("invalid SRTP auth key: {e}")))?;
         mac.update(auth_portion);
         mac.update(&roc.to_be_bytes());
@@ -151,24 +161,41 @@ impl SrtpDecryptor {
         // AES-256-CM 密钥流解密
         let encrypted_payload = &auth_portion[header.header_len..];
         let mut payload = encrypted_payload.to_vec();
-        apply_aes256_cm(&self.cipher_key, &self.salt, header.ssrc, packet_index, &mut payload);
+        apply_aes256_cm(
+            &self.cipher_key,
+            &self.salt,
+            header.ssrc,
+            packet_index,
+            &mut payload,
+        );
 
         state.update(header.sequence_number, packet_index);
         Ok((header, payload))
     }
 
     /// 供离线单元测试与回放工具加密构造 SRTP 包。
-    pub fn encrypt_for_test(&self, header_bytes: &[u8], payload: &[u8], roc: u32) -> Result<Vec<u8>> {
+    pub fn encrypt_for_test(
+        &self,
+        header_bytes: &[u8],
+        payload: &[u8],
+        roc: u32,
+    ) -> Result<Vec<u8>> {
         let header = parse_rtp_header(header_bytes)?;
         let packet_index = ((roc as u64) << 16) | (header.sequence_number as u64);
         let mut ct = payload.to_vec();
-        apply_aes256_cm(&self.cipher_key, &self.salt, header.ssrc, packet_index, &mut ct);
+        apply_aes256_cm(
+            &self.cipher_key,
+            &self.salt,
+            header.ssrc,
+            packet_index,
+            &mut ct,
+        );
 
         let mut out = Vec::with_capacity(header_bytes.len() + ct.len() + SRTP_AUTH_TAG_LEN);
         out.extend_from_slice(header_bytes);
         out.extend_from_slice(&ct);
 
-        let mut mac = HmacSha1::new_from_slice(&self.auth_key)
+        let mut mac = <HmacSha1 as Mac>::new_from_slice(&self.auth_key)
             .map_err(|e| CoreError::Protocol(format!("invalid SRTP auth key: {e}")))?;
         mac.update(&out);
         mac.update(&roc.to_be_bytes());
@@ -179,13 +206,7 @@ impl SrtpDecryptor {
 }
 
 /// RFC 3711 §4.1.1 AES-CM 计数器生成与异或。
-fn apply_aes256_cm(
-    key: &[u8; 32],
-    salt: &[u8; 14],
-    ssrc: u32,
-    packet_index: u64,
-    data: &mut [u8],
-) {
+fn apply_aes256_cm(key: &[u8; 32], salt: &[u8; 14], ssrc: u32, packet_index: u64, data: &mut [u8]) {
     let cipher = Aes256::new(GenericArray::from_slice(key));
     let mut iv = [0u8; 16];
     iv[..14].copy_from_slice(salt);

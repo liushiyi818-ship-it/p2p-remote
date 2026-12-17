@@ -55,16 +55,29 @@ pub fn build_auto_fbu(enabled: bool) -> [u8; 2] {
 /// 已解析的服务端元数据事件。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MetadataEvent {
-    CursorCache { cursor_id: u32, width: u16, height: u16 },
-    DisplayLayout { width: u32, height: u32, rearm_needed: bool },
-    IgnoredCompat { tag: u16, payload_len: usize },
+    CursorCache {
+        cursor_id: u32,
+        width: u16,
+        height: u16,
+    },
+    DisplayLayout {
+        width: u32,
+        height: u32,
+        rearm_needed: bool,
+    },
+    IgnoredCompat {
+        tag: u16,
+        payload_len: usize,
+    },
 }
 
 /// 解析 `0x450` / `0x451` / `0x453` / `0x455` / `0x456` 元数据帧。
 /// 帧格式：`tag: u16_be | len: u32_be | payload[len]`。
 pub fn parse_metadata_message(frame: &[u8]) -> Result<MetadataEvent> {
     if frame.len() < 6 {
-        return Err(CoreError::Protocol("metadata frame shorter than 6 bytes".into()));
+        return Err(CoreError::Protocol(
+            "metadata frame shorter than 6 bytes".into(),
+        ));
     }
     let tag = u16::from_be_bytes(frame[0..2].try_into().unwrap());
     let len = u32::from_be_bytes(frame[2..6].try_into().unwrap()) as usize;

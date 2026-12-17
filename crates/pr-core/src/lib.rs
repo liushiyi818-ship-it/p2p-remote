@@ -46,10 +46,25 @@ pub enum ProtocolKind {
 /// 统一输入事件（UI 层采集后发往内核）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum InputEvent {
-    PointerMove { x: i32, y: i32 },
-    PointerButton { button: u8, pressed: bool, x: i32, y: i32 },
-    Scroll { dx: i32, dy: i32 },
-    Key { keysym: u32, keycode: u32, pressed: bool },
+    PointerMove {
+        x: i32,
+        y: i32,
+    },
+    PointerButton {
+        button: u8,
+        pressed: bool,
+        x: i32,
+        y: i32,
+    },
+    Scroll {
+        dx: i32,
+        dy: i32,
+    },
+    Key {
+        keysym: u32,
+        keycode: u32,
+        pressed: bool,
+    },
 }
 
 /// 会话状态事件（内核发往 UI 层）。

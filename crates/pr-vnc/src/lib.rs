@@ -59,7 +59,10 @@ impl VncConfig {
 }
 
 /// 从服务端提供的安全类型字节列表中选择最安全的支持项。
-pub fn select_vnc_security(offered: &[u8], preferred: &[VncSecurityType]) -> Result<VncSecurityType> {
+pub fn select_vnc_security(
+    offered: &[u8],
+    preferred: &[VncSecurityType],
+) -> Result<VncSecurityType> {
     for &p in preferred {
         if offered.contains(&(p as u8)) {
             return Ok(p);

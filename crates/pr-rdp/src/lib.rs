@@ -44,11 +44,7 @@ impl RdpConfig {
     }
 
     pub fn negotiated_codec(&self) -> VideoCodec {
-        if self.enable_egfx_h264 {
-            VideoCodec::H264
-        } else {
-            VideoCodec::H264
-        }
+        VideoCodec::H264
     }
 }
 
@@ -78,7 +74,9 @@ impl RdpSession {
     /// 请求动态分辨率调整（M2-1 接入 IronRDP DISP 通道后启用）。
     pub fn resize(&mut self, width: u16, height: u16) -> Result<()> {
         if width == 0 || height == 0 {
-            return Err(CoreError::Protocol("RDP resolution must be non-zero".into()));
+            return Err(CoreError::Protocol(
+                "RDP resolution must be non-zero".into(),
+            ));
         }
         self.config.width = width;
         self.config.height = height;
