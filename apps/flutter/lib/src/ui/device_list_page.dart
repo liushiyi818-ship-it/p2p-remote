@@ -4,7 +4,7 @@ import '../bridge/pr_ffi_api.dart';
 import '../models/device.dart';
 import 'session_page.dart';
 
-/// 设备库主页（M2-6 骨架）。
+/// 设备库主页：支持协议筛选、局域网 mDNS 扫描、手动添加/删除设备。
 class DeviceListPage extends StatefulWidget {
   const DeviceListPage({super.key, required this.bridge});
 
@@ -35,6 +35,138 @@ class _DeviceListPageState extends State<DeviceListPage> {
     ),
   ];
 
+  ProtocolKind? _filter;
+  bool _scanning = false;
+
+  List<RemoteDevice> get _visibleDevices => _filter == null
+      ? _devices
+      : _devices.where((d) => d.protocol == _filter).toList();
+
+  Future<void> _scanLan() async {
+    if (_scanning) return;
+    setState(() => _scanning = true);
+    try {
+      final found = await widget.bridge.discoverLanDevices();
+      if (!mounted) return;
+      var added = 0;
+      setState(() {
+        for (final item in found) {
+          final exists = _devices.any(
+            (d) => d.host == item.hostname && d.port == item.port,
+          );
+          if (!exists) {
+            _devices.add(item.toRemoteDevice());
+            added++;
+          }
+        }
+      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('扫描完成，发现 ${found.length} 台设备（新增 $added 台）')),
+      );
+    } finally {
+      if (mounted) setState(() => _scanning = false);
+    }
+  }
+
+  Future<void> _showAddDialog() async {
+    final nameCtrl = TextEditingController();
+    final hostCtrl = TextEditingController();
+    final portCtrl = TextEditingController(text: '5900');
+    final userCtrl = TextEditingController();
+    var protocol = ProtocolKind.appleScreenSharing;
+    var h264Only = true;
+
+    final created = await showDialog<RemoteDevice>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) => AlertDialog(
+          title: const Text('添加远程设备'),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                TextField(
+                  controller: nameCtrl,
+                  decoration: const InputDecoration(labelText: '显示名称'),
+                ),
+                TextField(
+                  controller: hostCtrl,
+                  decoration: const InputDecoration(labelText: '主机 / IP'),
+                ),
+                const SizedBox(height: 8),
+                DropdownButtonFormField<ProtocolKind>(
+                  value: protocol,
+                  decoration: const InputDecoration(labelText: '协议'),
+                  items: ProtocolKind.values
+                      .map(
+                        (p) => DropdownMenuItem(
+                          value: p,
+                          child: Text(p.displayName),
+                        ),
+                      )
+                      .toList(),
+                  onChanged: (v) {
+                    if (v == null) return;
+                    setDialogState(() {
+                      protocol = v;
+                      portCtrl.text = v.defaultPort.toString();
+                    });
+                  },
+                ),
+                TextField(
+                  controller: portCtrl,
+                  keyboardType: TextInputType.number,
+                  decoration: const InputDecoration(labelText: '端口'),
+                ),
+                TextField(
+                  controller: userCtrl,
+                  decoration: const InputDecoration(labelText: '用户名（可选）'),
+                ),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('强制 H.264 4:2:0'),
+                  subtitle: const Text('推荐 Android / AMD 设备开启'),
+                  value: h264Only,
+                  onChanged: (v) => setDialogState(() => h264Only = v),
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: () {
+                final host = hostCtrl.text.trim();
+                if (host.isEmpty) return;
+                final port = int.tryParse(portCtrl.text.trim()) ?? protocol.defaultPort;
+                final name = nameCtrl.text.trim().isEmpty ? host : nameCtrl.text.trim();
+                Navigator.of(ctx).pop(
+                  RemoteDevice(
+                    id: 'manual:${DateTime.now().microsecondsSinceEpoch}',
+                    name: name,
+                    host: host,
+                    port: port,
+                    protocol: protocol,
+                    username: userCtrl.text.trim().isEmpty ? null : userCtrl.text.trim(),
+                    h264Only: h264Only,
+                  ),
+                );
+              },
+              child: const Text('保存'),
+            ),
+          ],
+        ),
+      ),
+    );
+
+    if (created != null && mounted) {
+      setState(() => _devices.add(created));
+    }
+  }
+
   void _openSession(RemoteDevice device) {
     Navigator.of(context).push(
       MaterialPageRoute<void>(
@@ -43,28 +175,92 @@ class _DeviceListPageState extends State<DeviceListPage> {
     );
   }
 
+  IconData _iconFor(ProtocolKind kind) => switch (kind) {
+        ProtocolKind.appleScreenSharing => Icons.laptop_mac,
+        ProtocolKind.rdp => Icons.desktop_windows,
+        ProtocolKind.vnc => Icons.monitor,
+        ProtocolKind.ssh => Icons.terminal,
+      };
+
   @override
   Widget build(BuildContext context) {
+    final visible = _visibleDevices;
     return Scaffold(
       appBar: AppBar(
         title: const Text('p2p-remote 设备库'),
+        actions: [
+          IconButton(
+            tooltip: '扫描局域网设备',
+            onPressed: _scanning ? null : _scanLan,
+            icon: _scanning
+                ? const SizedBox(
+                    width: 18,
+                    height: 18,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  )
+                : const Icon(Icons.radar),
+          ),
+        ],
       ),
-      body: ListView.builder(
-        itemCount: _devices.length,
-        itemBuilder: (context, index) {
-          final d = _devices[index];
-          return ListTile(
-            leading: Icon(
-              d.protocol == ProtocolKind.rdp ? Icons.desktop_windows : Icons.laptop_mac,
+      floatingActionButton: FloatingActionButton.extended(
+        onPressed: _showAddDialog,
+        icon: const Icon(Icons.add),
+        label: const Text('添加设备'),
+      ),
+      body: Column(
+        children: [
+          SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+            child: Row(
+              children: [
+                FilterChip(
+                  label: const Text('全部'),
+                  selected: _filter == null,
+                  onSelected: (_) => setState(() => _filter = null),
+                ),
+                const SizedBox(width: 8),
+                ...ProtocolKind.values.map(
+                  (p) => Padding(
+                    padding: const EdgeInsets.only(right: 8),
+                    child: FilterChip(
+                      label: Text(p.displayName),
+                      selected: _filter == p,
+                      onSelected: (_) => setState(() => _filter = p),
+                    ),
+                  ),
+                ),
+              ],
             ),
-            title: Text(d.name),
-            subtitle: Text('${d.protocol.displayName} · ${d.host}:${d.port}'),
-            trailing: Chip(
-              label: Text(d.h264Only ? 'H.264' : 'HEVC'),
-            ),
-            onTap: () => _openSession(d),
-          );
-        },
+          ),
+          Expanded(
+            child: visible.isEmpty
+                ? const Center(child: Text('暂无匹配设备，点击右上角扫描或右下角添加'))
+                : ListView.builder(
+                    itemCount: visible.length,
+                    itemBuilder: (context, index) {
+                      final d = visible[index];
+                      return ListTile(
+                        leading: Icon(_iconFor(d.protocol)),
+                        title: Text(d.name),
+                        subtitle: Text('${d.protocol.displayName} · ${d.host}:${d.port}'),
+                        trailing: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Chip(label: Text(d.h264Only ? 'H.264' : 'HEVC')),
+                            IconButton(
+                              tooltip: '删除设备',
+                              icon: const Icon(Icons.delete_outline),
+                              onPressed: () => setState(() => _devices.remove(d)),
+                            ),
+                          ],
+                        ),
+                        onTap: () => _openSession(d),
+                      );
+                    },
+                  ),
+          ),
+        ],
       ),
     );
   }
