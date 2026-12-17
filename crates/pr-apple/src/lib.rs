@@ -3,6 +3,7 @@
 //! 已实现里程碑模块：
 //! - M0-2: [`handshake`] 版本 `003.889` 与安全类型协商
 //! - M0-3: [`auth`] type 33（RSA1 信封 + SRP-6a / PBKDF2-HMAC-SHA512 / `SHA256(K)[0:16]`）
+//! - M0-3: [`srp_groups`] 经核验的 RFC 5054 4096-bit SRP-6a 安全素数群（`g = 5`）
 //! - M0-4: [`known_hosts`] 首次连接 RSA 公钥 TOFU 固定
 //! - M0-5/M0-6: [`record`] AES-128-CBC 持续记录层、`SHA-1(seq || plaintext)` 校验、`0x44f` 重新密钥
 //! - M0-7/M0-8: [`display`] `0x1d` SetDisplayConfiguration、`0x09` AutoFBU、`0x450/0x451` 元数据解析
@@ -16,6 +17,7 @@ pub mod input;
 pub mod known_hosts;
 pub mod media_offer;
 pub mod record;
+pub mod srp_groups;
 
 pub use auth::{
     derive_wrap_key, frame_rsa1_envelope, parse_rsa1_envelope, Srp6aClient, Srp6aParams,
@@ -39,3 +41,4 @@ pub use record::{
     build_set_encryption, compute_record_mac, EncryptionMode, RecordLayer, RecordReassembler,
     MSG_REKEY,
 };
+pub use srp_groups::{rfc5054_4096_modulus, RFC5054_4096_GENERATOR_G};

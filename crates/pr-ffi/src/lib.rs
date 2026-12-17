@@ -7,7 +7,14 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+use pr_apple::{
+    build_set_display_configuration, DisplayConfig, MediaStreamOffer, DEFAULT_MEDIA_UDP_PORT,
+};
 use pr_core::{CoreError, InputEvent, ProtocolKind, Result, SessionEvent, VideoCodec};
+use pr_decode::{D3d11DecoderConfig, DecoderBackend, MediaCodecConfig};
+use pr_rdp::RdpConfig;
+use pr_ssh::SshConfig;
+use pr_vnc::VncConfig;
 use serde::{Deserialize, Serialize};
 
 /// 跨语言连接配置 DTO。
@@ -37,6 +44,63 @@ impl FfiConnectConfig {
             refresh_hz: 60,
         }
     }
+
+    /// 构造默认保守的媒体流 offer（兼容 Windows AMD 与 Android MediaCodec）。
+    pub fn to_media_offer(&self) -> MediaStreamOffer {
+        MediaStreamOffer {
+            codec: if self.h264_only {
+                VideoCodec::H264
+            } else {
+                VideoCodec::Hevc
+            },
+            payload_type: pr_apple::RTP_PAYLOAD_H264,
+            tiles_per_frame: 1,
+            rtp_port: DEFAULT_MEDIA_UDP_PORT,
+            max_width: self.width,
+            max_height: self.height,
+            max_fps: self.refresh_hz.min(u8::MAX as u16) as u8,
+        }
+    }
+
+    /// 构造 Apple 虚拟显示器配置报文（`0x1d`）。
+    pub fn to_apple_display_packet(&self) -> [u8; 13] {
+        build_set_display_configuration(DisplayConfig {
+            width: self.width,
+            height: self.height,
+            scale_factor: 1,
+            refresh_hz: self.refresh_hz,
+        })
+    }
+
+    /// 转换为对应协议的强类型配置描述（供内核分发）。
+    pub fn describe_backend(&self) -> String {
+        match self.protocol {
+            ProtocolKind::AppleScreenSharing => {
+                format!(
+                    "apple-rfb-003.889 {}:{} ({}x{}@{})",
+                    self.host, self.port, self.width, self.height, self.refresh_hz
+                )
+            }
+            ProtocolKind::Rdp => {
+                let rdp = RdpConfig::win11_default(
+                    &self.host,
+                    self.username.as_deref().unwrap_or("user"),
+                );
+                format!("rdp {}:{} (nla={})", rdp.host, rdp.port, rdp.enable_nla)
+            }
+            ProtocolKind::Vnc => {
+                let vnc = VncConfig::lan_default(&self.host);
+                format!("vnc {}:{}", vnc.host, vnc.port)
+            }
+            ProtocolKind::Ssh => {
+                let ssh = SshConfig::default_terminal(
+                    &self.host,
+                    self.username.as_deref().unwrap_or("user"),
+                );
+                format!("ssh {}@{}:{}", ssh.username, ssh.host, ssh.port)
+            }
+        }
+    }
 }
 
 /// 外部纹理句柄抽象（零拷贝交给 Flutter `Texture` widget）。
@@ -48,6 +112,15 @@ pub enum ExternalTextureHandle {
     AndroidSurfaceTexture { texture_id: i64 },
     /// CPU 回退或调试占位。
     Unassigned,
+}
+
+/// 返回指定平台解码后端的推荐默认配置摘要。
+pub fn recommended_decoder_h264_only(backend: DecoderBackend) -> bool {
+    match backend {
+        DecoderBackend::D3d11Va => !D3d11DecoderConfig::default().allow_hevc_444,
+        DecoderBackend::MediaCodec => !MediaCodecConfig::safe_default().supports_hevc_444,
+        DecoderBackend::SoftwareFallback => true,
+    }
 }
 
 /// 当前会话状态快照。
@@ -203,6 +276,12 @@ mod tests {
     fn session_lifecycle_and_texture_binding() {
         let mgr = SessionManager::new();
         let cfg = FfiConnectConfig::apple_lan_default("mac.local", Some("dev".into()));
+        assert_eq!(cfg.to_media_offer().payload_type, 123);
+        assert_eq!(cfg.to_apple_display_packet()[0], 0x1d);
+        assert!(cfg.describe_backend().contains("apple-rfb-003.889"));
+        assert!(recommended_decoder_h264_only(DecoderBackend::D3d11Va));
+        assert!(recommended_decoder_h264_only(DecoderBackend::MediaCodec));
+
         let sid = mgr.create_session(cfg);
 
         mgr.attach_texture(
