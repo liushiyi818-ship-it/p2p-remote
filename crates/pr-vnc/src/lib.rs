@@ -332,11 +332,26 @@ pub async fn apply_next_rectangle<R: AsyncRead + Unpin>(
         let src_x = reader.read_u16().await?;
         let src_y = reader.read_u16().await?;
         fb.apply_copy_rect(rect, src_x, src_y)?;
+    } else if rect.encoding == VncEncoding::Tight as i32 {
+        let control = reader.read_u8().await?;
+        let (_reset_mask, sub) = tight::parse_tight_control(control)?;
+        match sub {
+            tight::TightSubEncoding::Fill => {
+                let mut rgb = [0u8; 3];
+                reader.read_exact(&mut rgb).await?;
+                fb.fill_rect(rect, [rgb[0], rgb[1], rgb[2], 255])?;
+            }
+            _ => {
+                return Err(CoreError::Unimplemented(
+                    "Tight Basic/JPEG stream decoding pending zlib/jpeg wiring",
+                ));
+            }
+        }
     } else if rect.encoding == VncEncoding::DesktopSize as i32 {
         fb.resize(rect.width, rect.height);
     } else {
         return Err(CoreError::Unimplemented(
-            "unsupported VNC rectangle encoding (Tight/ZRLE pending)",
+            "unsupported VNC rectangle encoding (ZRLE pending)",
         ));
     }
     Ok(rect)
@@ -638,6 +653,30 @@ mod tests {
 
             apply_next_rectangle(&mut client, &mut fb).await.unwrap();
             assert_eq!((fb.width(), fb.height()), (4, 4));
+            srv.await.unwrap();
+        });
+    }
+
+    #[test]
+    fn apply_next_rectangle_handles_tight_fill_over_duplex() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let (mut client, mut server) = duplex(256);
+            let srv = tokio::spawn(async move {
+                server.write_u16(1).await.unwrap();
+                server.write_u16(1).await.unwrap();
+                server.write_u16(2).await.unwrap();
+                server.write_u16(2).await.unwrap();
+                server.write_i32(VncEncoding::Tight as i32).await.unwrap();
+                server.write_u8(0x80).await.unwrap(); // Tight Fill
+                server.write_all(&[12, 34, 56]).await.unwrap();
+            });
+
+            let mut fb = Framebuffer::new(4, 4);
+            apply_next_rectangle(&mut client, &mut fb).await.unwrap();
+            assert_eq!(fb.pixel_at(1, 1), Some([12, 34, 56, 255]));
+            assert_eq!(fb.pixel_at(2, 2), Some([12, 34, 56, 255]));
+            assert_eq!(fb.pixel_at(0, 0), Some([0, 0, 0, 0]));
             srv.await.unwrap();
         });
     }
