@@ -8,6 +8,7 @@ use pr_apple::perform_handshake;
 use pr_core::{CoreError, ProtocolKind};
 use pr_discovery::discover_lan;
 use pr_ffi::{DeviceProfile, DeviceStore};
+use pr_media::{open_default_sink, platform_audio_backend, AudioFrame, AudioSink, AudioVolume};
 use pr_net::connect_tcp_with_timeout;
 use pr_rdp::{RdpConfig, RdpSession, RdpSessionEvent, DEFAULT_RDP_PORT};
 use pr_ssh::{read_ssh_banner, SshAuth, SshClient, SshConfig, TunnelSpec, DEFAULT_SSH_PORT};
@@ -85,6 +86,9 @@ enum Commands {
         /// 将最后一帧保存为 PPM(P6) 供目视核对
         #[arg(long)]
         dump_ppm: Option<PathBuf>,
+        /// 将 RDPSND 解码后的 PCM 输出到平台音频设备（Windows WASAPI / Android AudioTrack）
+        #[arg(long)]
+        play_audio: bool,
     },
     /// 探测局域网标准 VNC（RFB 3.8）服务端版本与安全类型
     ProbeVnc {
@@ -514,6 +518,7 @@ async fn main() -> anyhow::Result<()> {
             frames,
             timeout_secs,
             dump_ppm,
+            play_audio,
         } => {
             let password = std::env::var(&password_env)
                 .with_context(|| format!("failed to read RDP password env {password_env}"))?;
@@ -529,6 +534,7 @@ async fn main() -> anyhow::Result<()> {
                 %user,
                 nla = cfg.enable_nla,
                 frames,
+                play_audio,
                 "connecting RDP server"
             );
             let timeout = Duration::from_secs(timeout_secs.max(1));
@@ -551,29 +557,49 @@ async fn main() -> anyhow::Result<()> {
                 info.kerberos_authenticated
             );
             println!("RDP TLS cert SHA-256: {}", info.tls_server_cert_sha256);
-            if frames == 0 {
+            let play_only = play_audio && frames == 0;
+            if frames == 0 && !play_audio {
                 return Ok(());
             }
+            let mut audio_sink: Option<Box<dyn AudioSink>> = if play_audio {
+                let sink = open_default_sink()
+                    .context("failed to open default platform audio output device")?;
+                println!(
+                    "RDP audio playback enabled -> backend={}",
+                    platform_audio_backend()
+                );
+                Some(sink)
+            } else {
+                None
+            };
 
             let mut received = 0u32;
-            'frames: while received < frames {
-                let events = tokio::time::timeout(timeout, session.next_events())
-                    .await
-                    .with_context(|| {
-                        format!("timed out after {timeout_secs}s waiting for RDP session event")
-                    })??;
+            let mut audio_volume = AudioVolume::FULL;
+            'frames: loop {
+                let events = match tokio::time::timeout(timeout, session.next_events()).await {
+                    Ok(result) => result?,
+                    Err(_) if play_only => {
+                        println!("RDP audio playback finished (no events for {timeout_secs}s)");
+                        break 'frames;
+                    }
+                    Err(_) => anyhow::bail!(
+                        "timed out after {timeout_secs}s waiting for RDP session event"
+                    ),
+                };
                 for event in events {
                     match event {
                         RdpSessionEvent::GraphicsUpdate { region } => {
                             received += 1;
-                            println!(
-                                "Frame {received}/{frames}: region=({}, {}) {}x{}",
-                                region.left,
-                                region.top,
-                                region.width(),
-                                region.height()
-                            );
-                            if received >= frames {
+                            if frames > 0 {
+                                println!(
+                                    "Frame {received}/{frames}: region=({}, {}) {}x{}",
+                                    region.left,
+                                    region.top,
+                                    region.width(),
+                                    region.height()
+                                );
+                            }
+                            if frames > 0 && received >= frames {
                                 if let Some(path) = &dump_ppm {
                                     let (width, height) = session
                                         .framebuffer_dimensions()
@@ -587,12 +613,18 @@ async fn main() -> anyhow::Result<()> {
                                 break 'frames;
                             }
                         }
-                        RdpSessionEvent::Terminate(reason) => anyhow::bail!(
-                            "RDP server terminated session after {received}/{frames} frame(s): {reason}"
-                        ),
-                        RdpSessionEvent::DesktopResized { width, height } => println!(
-                            "RDP desktop resized to {width}x{height}"
-                        ),
+                        RdpSessionEvent::Terminate(reason) => {
+                            if play_only {
+                                println!("RDP server terminated session: {reason}");
+                                break 'frames;
+                            }
+                            anyhow::bail!(
+                                "RDP server terminated session after {received}/{frames} frame(s): {reason}"
+                            );
+                        }
+                        RdpSessionEvent::DesktopResized { width, height } => {
+                            println!("RDP desktop resized to {width}x{height}")
+                        }
                         RdpSessionEvent::LogonComplete => println!("RDP logon complete"),
                         RdpSessionEvent::SessionId(id) => println!("RDP session id: {id}"),
                         RdpSessionEvent::ClipboardText { text } => {
@@ -614,14 +646,35 @@ async fn main() -> anyhow::Result<()> {
                                 "RDP audio PCM: {sample_rate}Hz {channels}ch {} samples ts={timestamp}",
                                 pcm.len()
                             );
+                            if let Some(sink) = audio_sink.as_mut() {
+                                let mut samples = pcm;
+                                audio_volume.apply_to(&mut samples, channels);
+                                sink.write_frame(&AudioFrame {
+                                    sample_rate,
+                                    channels,
+                                    timestamp_us: u64::from(timestamp),
+                                    samples,
+                                })
+                                .with_context(|| {
+                                    format!(
+                                        "failed to play RDP audio ({sample_rate}Hz {channels}ch)"
+                                    )
+                                })?;
+                            }
                         }
                         RdpSessionEvent::AudioVolume { left, right } => {
+                            audio_volume = AudioVolume::new(left, right);
                             println!("RDP audio volume: left={left} right={right}");
                         }
                         RdpSessionEvent::AudioPitch { pitch } => {
                             println!("RDP audio pitch: {pitch}");
                         }
-                        RdpSessionEvent::AudioClose => println!("RDP audio closed"),
+                        RdpSessionEvent::AudioClose => {
+                            println!("RDP audio closed");
+                            if let Some(sink) = audio_sink.as_mut() {
+                                sink.flush().context("failed to flush RDP audio output")?;
+                            }
+                        }
                         RdpSessionEvent::PointerDefault
                         | RdpSessionEvent::PointerHidden
                         | RdpSessionEvent::PointerPosition { .. }

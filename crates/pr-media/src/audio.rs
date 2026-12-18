@@ -5,6 +5,13 @@
 
 use pr_core::Result;
 
+pub mod audiotrack;
+pub mod jni;
+#[cfg(target_os = "windows")]
+pub mod wasapi;
+
+pub use audiotrack::AudioTrackSink;
+
 /// 音频编码格式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AudioCodec {
@@ -26,6 +33,84 @@ pub struct AudioFrame {
 pub trait AudioSink: Send {
     fn write_frame(&mut self, frame: &AudioFrame) -> Result<()>;
     fn flush(&mut self) -> Result<()>;
+}
+
+/// 左右声道音量（0..=65535，对应 RDPSND `SNDVOL`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AudioVolume {
+    pub left: u16,
+    pub right: u16,
+}
+
+impl AudioVolume {
+    pub const FULL: Self = Self {
+        left: u16::MAX,
+        right: u16::MAX,
+    };
+
+    pub const fn new(left: u16, right: u16) -> Self {
+        Self { left, right }
+    }
+
+    pub const fn is_full(&self) -> bool {
+        self.left == u16::MAX && self.right == u16::MAX
+    }
+
+    /// 按声道增益就地缩放交错 PCM；单声道取左右平均值。
+    pub fn apply_to(&self, pcm: &mut [i16], channels: u16) {
+        if self.is_full() || channels == 0 || pcm.is_empty() {
+            return;
+        }
+        let ch = usize::from(channels);
+        for (index, sample) in pcm.iter_mut().enumerate() {
+            let gain = match channels {
+                1 => (u32::from(self.left) + u32::from(self.right)) / 2,
+                _ => match index % ch {
+                    0 => u32::from(self.left),
+                    1 => u32::from(self.right),
+                    _ => continue,
+                },
+            };
+            let scaled = (i32::from(*sample) * gain as i32) / i32::from(u16::MAX);
+            *sample = scaled as i16;
+        }
+    }
+}
+
+/// 打开当前平台的默认音频输出后端（Windows WASAPI / Android AudioTrack）。
+#[cfg(target_os = "windows")]
+pub fn open_default_sink() -> Result<Box<dyn AudioSink>> {
+    Ok(Box::new(wasapi::WasapiSink::new()?))
+}
+
+/// 打开当前平台的默认音频输出后端（Windows WASAPI / Android AudioTrack）。
+#[cfg(target_os = "android")]
+pub fn open_default_sink() -> Result<Box<dyn AudioSink>> {
+    Ok(Box::new(audiotrack::AudioTrackSink::new()?))
+}
+
+/// 打开当前平台的默认音频输出后端（Windows WASAPI / Android AudioTrack）。
+#[cfg(not(any(target_os = "windows", target_os = "android")))]
+pub fn open_default_sink() -> Result<Box<dyn AudioSink>> {
+    Err(pr_core::CoreError::Unimplemented(
+        "no platform audio sink backend for this target (Windows WASAPI / Android AudioTrack only)",
+    ))
+}
+
+/// 当前平台音频输出后端名称。
+pub const fn platform_audio_backend() -> &'static str {
+    #[cfg(target_os = "windows")]
+    {
+        "wasapi"
+    }
+    #[cfg(target_os = "android")]
+    {
+        "audiotrack"
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "android")))]
+    {
+        "unsupported"
+    }
 }
 
 /// 简易音画同步偏差估算器（返回 `video_pts - audio_pts`，正值表示视频超前）。
@@ -64,5 +149,33 @@ mod tests {
         assert_eq!(t.drift_us(), Some(25_000));
         t.update_audio(140_000);
         assert_eq!(t.drift_us(), Some(-15_000));
+    }
+
+    #[test]
+    fn audio_volume_scales_interleaved_stereo_and_mono() {
+        let mut stereo = [10_000i16, -20_000, 32_767, -32_768];
+        AudioVolume::new(32_768, 16_384).apply_to(&mut stereo, 2);
+        assert_eq!(stereo[0], 5_000);
+        assert_eq!(stereo[1], -5_000);
+        assert_eq!(stereo[2], 16_383);
+        assert_eq!(stereo[3], -8_192);
+
+        let mut mono = [10_000i16, -20_000];
+        AudioVolume::new(65_535, 0).apply_to(&mut mono, 1);
+        assert_eq!(mono[0], 4_999);
+        assert_eq!(mono[1], -9_999);
+
+        let untouched = [12_345i16, -12_345];
+        let mut copy = untouched;
+        AudioVolume::FULL.apply_to(&mut copy, 2);
+        assert_eq!(copy, untouched);
+    }
+
+    #[test]
+    fn platform_audio_backend_matches_target() {
+        #[cfg(target_os = "windows")]
+        assert_eq!(platform_audio_backend(), "wasapi");
+        #[cfg(target_os = "android")]
+        assert_eq!(platform_audio_backend(), "audiotrack");
     }
 }

@@ -19,6 +19,7 @@ use pr_apple::{
 use pr_core::{CoreError, InputEvent, ProtocolKind, Result, SessionEvent, VideoCodec};
 use pr_decode::{D3d11DecoderConfig, DecoderBackend, MediaCodecConfig};
 use pr_discovery::{discover_lan, DiscoveredHost};
+use pr_media::{AudioFrame, AudioSink, AudioVolume};
 use pr_rdp::RdpConfig;
 use pr_ssh::SshConfig;
 use pr_vnc::VncConfig;
@@ -408,6 +409,111 @@ fn snapshot_from(session_id: u64, rec: &SessionRecord) -> SessionSnapshot {
     }
 }
 
+/// 当前平台音频输出后端名称（`"wasapi"` / `"audiotrack"` / `"unsupported"`）。
+pub fn audio_backend_name() -> &'static str {
+    pr_media::platform_audio_backend()
+}
+
+/// 供 Android embedding 在任意 Java native 方法中注册 `JNIEnv*`，以便后续创建
+/// `AudioTrack` 播放器。返回 0 表示成功，-1 表示失败。
+///
+/// # Safety
+/// `jni_env` 必须是当前线程上由 JVM 传入的有效 `JNIEnv*`（JNI C ABI）。
+#[no_mangle]
+pub unsafe extern "system" fn prdesk_android_bind_jni_env(jni_env: *mut std::ffi::c_void) -> i32 {
+    match unsafe { pr_media::audio::audiotrack::set_java_vm_from_jni_env(jni_env) } {
+        Ok(()) => 0,
+        Err(_) => -1,
+    }
+}
+
+/// 跨语言音频播放器：把 RDPSND 解码出的 PCM 按当前音量写入平台默认输出设备。
+pub struct FfiAudioPlayer {
+    volume: Mutex<AudioVolume>,
+    sink: Mutex<Option<Box<dyn AudioSink>>>,
+}
+
+impl FfiAudioPlayer {
+    /// 打开当前平台默认音频输出设备（Windows WASAPI / Android AudioTrack）。
+    pub fn open() -> Result<Self> {
+        Ok(Self::from_boxed(pr_media::open_default_sink()?))
+    }
+
+    /// 使用自定义 `AudioSink` 构造（测试或由平台层注入播放后端）。
+    pub fn with_sink(sink: impl AudioSink + 'static) -> Self {
+        Self::from_boxed(Box::new(sink))
+    }
+
+    fn from_boxed(sink: Box<dyn AudioSink>) -> Self {
+        Self {
+            volume: Mutex::new(AudioVolume::FULL),
+            sink: Mutex::new(Some(sink)),
+        }
+    }
+
+    pub fn set_volume(&self, left: u16, right: u16) {
+        *self.volume.lock().expect("audio volume poisoned") = AudioVolume::new(left, right);
+    }
+
+    pub fn volume(&self) -> AudioVolume {
+        *self.volume.lock().expect("audio volume poisoned")
+    }
+
+    /// 写入一帧 PCM（写入前按当前音量缩放）；`timestamp` 单位与 RDPSND 一致为微秒。
+    pub fn write_pcm(
+        &self,
+        sample_rate: u32,
+        channels: u16,
+        timestamp: u32,
+        mut pcm: Vec<i16>,
+    ) -> Result<()> {
+        if pcm.is_empty() {
+            return Ok(());
+        }
+        if sample_rate == 0 || channels == 0 {
+            return Err(CoreError::Protocol(
+                "invalid PCM frame format (sample rate/channels must be non-zero)".into(),
+            ));
+        }
+        let ch = usize::from(channels);
+        if pcm.len() % ch != 0 {
+            return Err(CoreError::Protocol(format!(
+                "PCM sample count {} is not divisible by {channels} channels",
+                pcm.len()
+            )));
+        }
+        self.volume().apply_to(&mut pcm, channels);
+        let mut guard = self.sink.lock().expect("audio sink poisoned");
+        let sink = guard
+            .as_mut()
+            .ok_or_else(|| CoreError::Protocol("audio player is closed".into()))?;
+        sink.write_frame(&AudioFrame {
+            sample_rate,
+            channels,
+            timestamp_us: u64::from(timestamp),
+            samples: pcm,
+        })
+    }
+
+    /// 排空当前输出缓冲。
+    pub fn flush(&self) -> Result<()> {
+        let mut guard = self.sink.lock().expect("audio sink poisoned");
+        if let Some(sink) = guard.as_mut() {
+            sink.flush()?;
+        }
+        Ok(())
+    }
+
+    /// 释放底层输出设备；返回是否确实关闭了一个打开的播放器。
+    pub fn close(&self) -> bool {
+        self.sink
+            .lock()
+            .expect("audio sink poisoned")
+            .take()
+            .is_some()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -495,5 +601,68 @@ mod tests {
         assert!(!r3.trusted);
         assert!(!r3.is_new_host);
         assert!(r3.previous_fingerprint_sha256.is_some());
+    }
+
+    #[derive(Clone, Default)]
+    struct RecordingSink {
+        frames: Arc<Mutex<Vec<AudioFrame>>>,
+        flushes: Arc<Mutex<usize>>,
+    }
+
+    impl AudioSink for RecordingSink {
+        fn write_frame(&mut self, frame: &AudioFrame) -> Result<()> {
+            self.frames.lock().unwrap().push(frame.clone());
+            Ok(())
+        }
+
+        fn flush(&mut self) -> Result<()> {
+            *self.flushes.lock().unwrap() += 1;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn ffi_audio_player_scales_volume_forwards_pcm_and_closes() {
+        assert!(matches!(
+            audio_backend_name(),
+            "wasapi" | "audiotrack" | "unsupported"
+        ));
+
+        let sink = RecordingSink::default();
+        let frames = sink.frames.clone();
+        let flushes = sink.flushes.clone();
+        let player = FfiAudioPlayer::with_sink(sink);
+        assert_eq!(player.volume(), AudioVolume::FULL);
+
+        player
+            .write_pcm(48_000, 2, 12_345, vec![10_000, -20_000, 32_767, -32_768])
+            .unwrap();
+        player.set_volume(32_768, 16_384);
+        player
+            .write_pcm(48_000, 2, 25_000, vec![10_000, -20_000, 32_767, -32_768])
+            .unwrap();
+        player.flush().unwrap();
+
+        assert!(player.write_pcm(48_000, 2, 0, Vec::new()).is_ok());
+        assert!(player.write_pcm(0, 2, 0, vec![0, 0]).is_err());
+        assert!(player.write_pcm(48_000, 2, 0, vec![0, 0, 0]).is_err());
+
+        let recorded = frames.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded[0].timestamp_us, 12_345);
+        assert_eq!(recorded[0].samples, vec![10_000, -20_000, 32_767, -32_768]);
+        assert_eq!(recorded[1].samples, vec![5_000, -5_000, 16_383, -8_192]);
+        assert_eq!(*flushes.lock().unwrap(), 1);
+
+        assert!(player.close());
+        assert!(!player.close());
+        assert!(player.flush().is_ok());
+        assert!(player.write_pcm(48_000, 2, 0, vec![1, 2]).is_err());
+    }
+
+    #[test]
+    fn android_bind_jni_env_rejects_null_pointer() {
+        let rc = unsafe { prdesk_android_bind_jni_env(std::ptr::null_mut()) };
+        assert_eq!(rc, -1);
     }
 }

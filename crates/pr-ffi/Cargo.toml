@@ -12,6 +12,7 @@ crate-type = ["rlib", "cdylib", "staticlib"]
 pr-core.workspace = true
 pr-apple.workspace = true
 pr-decode.workspace = true
+pr-media.workspace = true
 pr-net.workspace = true
 pr-rdp.workspace = true
 pr-vnc.workspace = true
