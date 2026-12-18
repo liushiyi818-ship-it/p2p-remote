@@ -5,9 +5,11 @@
 
 pub mod framebuffer;
 pub mod tight;
+pub mod zrle;
 
 pub use framebuffer::Framebuffer;
 pub use tight::TightDecoderState;
+pub use zrle::{CpixelCodec, ZrleDecoderState};
 
 use pr_core::{CoreError, InputEvent, Result};
 use serde::{Deserialize, Serialize};
@@ -318,13 +320,37 @@ pub async fn read_server_cut_text<R: AsyncRead + Unpin>(reader: &mut R) -> Resul
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
-/// 读取并应用一条 `FramebufferUpdate` 矩形到 `Framebuffer`（支持 `Raw`、`CopyRect`、`Tight Fill/Basic`、`DesktopSize`）。
+/// 跨矩形持久化的 VNC 矩形解码状态：Tight 4 条 zlib 流 + ZRLE 单条 zlib 流。
+#[derive(Debug)]
+pub struct VncDecoderState {
+    tight: TightDecoderState,
+    zrle: ZrleDecoderState,
+}
+
+impl VncDecoderState {
+    /// 按协商像素格式创建解码状态（ZRLE 的 CPIXEL 依据该格式解析）。
+    pub fn new(pixel_format: PixelFormat) -> Result<Self> {
+        Ok(Self {
+            tight: TightDecoderState::new(),
+            zrle: ZrleDecoderState::new(pixel_format)?,
+        })
+    }
+}
+
+impl Default for VncDecoderState {
+    fn default() -> Self {
+        Self::new(PixelFormat::rgba32_le())
+            .expect("PixelFormat::rgba32_le is a valid ZRLE true-color format")
+    }
+}
+
+/// 读取并应用一条 `FramebufferUpdate` 矩形到 `Framebuffer`（支持 `Raw`、`CopyRect`、`Tight Fill/Basic`、`ZRLE`、`DesktopSize`）。
 pub async fn apply_next_rectangle<R: AsyncRead + Unpin>(
     reader: &mut R,
     fb: &mut Framebuffer,
 ) -> Result<RectangleHeader> {
-    let mut tight_state = tight::TightDecoderState::new();
-    apply_next_rectangle_with_tight(reader, fb, &mut tight_state).await
+    let mut state = VncDecoderState::default();
+    apply_next_rectangle_with_state(reader, fb, &mut state).await
 }
 
 /// 读取并应用一条 `FramebufferUpdate` 矩形，复用持久化的 `TightDecoderState`（4 条 zlib 流）。
@@ -332,6 +358,25 @@ pub async fn apply_next_rectangle_with_tight<R: AsyncRead + Unpin>(
     reader: &mut R,
     fb: &mut Framebuffer,
     tight_state: &mut tight::TightDecoderState,
+) -> Result<RectangleHeader> {
+    let mut zrle_state = zrle::ZrleDecoderState::new(PixelFormat::rgba32_le())?;
+    apply_next_rectangle_inner(reader, fb, tight_state, &mut zrle_state).await
+}
+
+/// 读取并应用一条 `FramebufferUpdate` 矩形，复用 `VncDecoderState` 中的 Tight / ZRLE 持久化 zlib 流。
+pub async fn apply_next_rectangle_with_state<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    fb: &mut Framebuffer,
+    state: &mut VncDecoderState,
+) -> Result<RectangleHeader> {
+    apply_next_rectangle_inner(reader, fb, &mut state.tight, &mut state.zrle).await
+}
+
+async fn apply_next_rectangle_inner<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    fb: &mut Framebuffer,
+    tight_state: &mut tight::TightDecoderState,
+    zrle_state: &mut zrle::ZrleDecoderState,
 ) -> Result<RectangleHeader> {
     let rect = read_rectangle_header(reader).await?;
     if rect.encoding == VncEncoding::Raw as i32 {
@@ -379,11 +424,22 @@ pub async fn apply_next_rectangle_with_tight<R: AsyncRead + Unpin>(
                 ));
             }
         }
+    } else if rect.encoding == VncEncoding::Zrle as i32 {
+        let len = reader.read_u32().await? as usize;
+        if len > zrle::MAX_ZRLE_COMPRESSED_LEN {
+            return Err(CoreError::Protocol(format!(
+                "ZRLE rectangle payload too large: {len} bytes"
+            )));
+        }
+        let mut comp = vec![0u8; len];
+        reader.read_exact(&mut comp).await?;
+        let rgba = zrle_state.decode_rect(rect.width, rect.height, &comp)?;
+        fb.apply_raw_rect(rect, &rgba)?;
     } else if rect.encoding == VncEncoding::DesktopSize as i32 {
         fb.resize(rect.width, rect.height);
     } else {
         return Err(CoreError::Unimplemented(
-            "unsupported VNC rectangle encoding (ZRLE pending)",
+            "unsupported VNC rectangle encoding",
         ));
     }
     Ok(rect)
@@ -808,6 +864,87 @@ mod tests {
                 .unwrap();
             assert_eq!(fb.pixel_at(0, 3), Some([7, 8, 9, 255]));
             assert_eq!(fb.pixel_at(3, 3), Some([7, 8, 9, 255]));
+
+            srv.await.unwrap();
+        });
+    }
+
+    #[test]
+    fn apply_next_rectangle_handles_zrle_over_duplex() {
+        use flate2::{Compress, Compression, FlushCompress, Status};
+
+        fn compress_sync(comp: &mut Compress, data: &[u8]) -> Vec<u8> {
+            let mut out = vec![0u8; data.len() + 64];
+            let before_in = comp.total_in();
+            let before_out = comp.total_out();
+            let mut in_off = 0usize;
+            let mut out_off = 0usize;
+            loop {
+                let status = comp
+                    .compress(&data[in_off..], &mut out[out_off..], FlushCompress::Sync)
+                    .unwrap();
+                in_off = (comp.total_in() - before_in) as usize;
+                out_off = (comp.total_out() - before_out) as usize;
+                if in_off == data.len() && matches!(status, Status::Ok | Status::StreamEnd) {
+                    break;
+                }
+                if out_off == out.len() {
+                    out.resize(out.len() * 2, 0);
+                }
+            }
+            out.truncate(out_off);
+            out
+        }
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let (mut client, mut server) = duplex(4096);
+            let srv = tokio::spawn(async move {
+                // 服务端只维护一条持久 zlib 流，矩形间仅 Z_SYNC_FLUSH
+                let mut comp = Compress::new(Compression::default(), true);
+
+                // 矩形 1：(0,0) 2x2 纯色，rgba32_le 下 CPIXEL 字节序为 [B,G,R]
+                let mut tiles1 = vec![1u8];
+                tiles1.extend_from_slice(&[30, 20, 10]);
+                let z1 = compress_sync(&mut comp, &tiles1);
+
+                // 矩形 2：(2,1) 2x1 Raw：红 [255,0,0] => [0,0,255]，蓝 [0,0,255] => [255,0,0]
+                let mut tiles2 = vec![0u8];
+                tiles2.extend_from_slice(&[0, 0, 255]);
+                tiles2.extend_from_slice(&[255, 0, 0]);
+                let z2 = compress_sync(&mut comp, &tiles2);
+
+                server.write_u16(0).await.unwrap();
+                server.write_u16(0).await.unwrap();
+                server.write_u16(2).await.unwrap();
+                server.write_u16(2).await.unwrap();
+                server.write_i32(VncEncoding::Zrle as i32).await.unwrap();
+                server.write_u32(z1.len() as u32).await.unwrap();
+                server.write_all(&z1).await.unwrap();
+
+                server.write_u16(2).await.unwrap();
+                server.write_u16(1).await.unwrap();
+                server.write_u16(2).await.unwrap();
+                server.write_u16(1).await.unwrap();
+                server.write_i32(VncEncoding::Zrle as i32).await.unwrap();
+                server.write_u32(z2.len() as u32).await.unwrap();
+                server.write_all(&z2).await.unwrap();
+            });
+
+            let mut fb = Framebuffer::new(4, 2);
+            let mut state = VncDecoderState::new(PixelFormat::rgba32_le()).unwrap();
+
+            apply_next_rectangle_with_state(&mut client, &mut fb, &mut state)
+                .await
+                .unwrap();
+            assert_eq!(fb.pixel_at(0, 0), Some([10, 20, 30, 255]));
+            assert_eq!(fb.pixel_at(1, 1), Some([10, 20, 30, 255]));
+
+            apply_next_rectangle_with_state(&mut client, &mut fb, &mut state)
+                .await
+                .unwrap();
+            assert_eq!(fb.pixel_at(2, 1), Some([255, 0, 0, 255]));
+            assert_eq!(fb.pixel_at(3, 1), Some([0, 0, 255, 255]));
 
             srv.await.unwrap();
         });
