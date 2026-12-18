@@ -4,6 +4,7 @@ import 'package:p2p_remote_flutter/src/bridge/pr_ffi_api.dart';
 import 'package:p2p_remote_flutter/src/models/device.dart';
 import 'package:p2p_remote_flutter/src/ui/device_list_page.dart';
 import 'package:p2p_remote_flutter/src/ui/host_trust_dialog.dart';
+import 'package:p2p_remote_flutter/src/ui/p2p_page.dart';
 import 'package:p2p_remote_flutter/src/ui/settings_page.dart';
 
 void main() {
@@ -139,6 +140,34 @@ void main() {
 
     expect(find.text('Windows 11 工作站'), findsOneWidget);
     expect(find.text('Mac mini（局域网测试机）'), findsNothing);
+  });
+
+  testWidgets('P2pPage starts mock guest tunnel and exposes open-session action',
+      (tester) async {
+    final bridge = MockPrFfiBridge();
+    await tester.pumpWidget(MaterialApp(home: P2pPage(bridge: bridge)));
+
+    await tester.enterText(find.byKey(const Key('p2p-server')), '203.0.113.1:7000');
+    await tester.enterText(find.byKey(const Key('p2p-room')), 'demo');
+    await tester.enterText(find.byKey(const Key('p2p-token')), 'secret-token');
+
+    final startButton = find.byKey(const Key('p2p-start'));
+    await tester.ensureVisible(startButton);
+    await tester.tap(startButton);
+    await tester.pumpAndSettle();
+
+    expect(find.text('隧道已建立'), findsOneWidget);
+    expect(find.textContaining('UDP P2P 直连'), findsWidgets);
+    expect(find.byKey(const Key('p2p-open-session')), findsOneWidget);
+    expect(find.textContaining('本地会话地址：127.0.0.1:13389'), findsOneWidget);
+
+    final stopButton = find.byKey(const Key('p2p-stop'));
+    await tester.ensureVisible(stopButton);
+    await tester.tap(stopButton);
+    await tester.pumpAndSettle();
+
+    expect(find.text('隧道已停止'), findsOneWidget);
+    expect(find.textContaining('本地会话地址'), findsNothing);
   });
 
   testWidgets('SettingsPage updates ClientSettings callback', (tester) async {

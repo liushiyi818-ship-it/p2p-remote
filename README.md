@@ -30,7 +30,7 @@ p2p-remote/
 │  └─ pr-ffi/         # FFI 出口（flutter_rust_bridge 配置就绪，含局域网发现/会话/TOFU/输入分发 DTO）
 ├─ apps/
 │  ├─ cli/            # prdesk 命令行（list / connect / probe-* / rdp-connect / vnc-connect / ssh-connect / sftp-ls / p2p-serve / p2p-host / p2p-connect）
-│  ├─ flutter/        # Windows / Android 客户端（设备库、会话页、SSH 终端页、设置页、TOFU 弹窗、P2P 桥接契约与 Mock、Widget 测试）
+│  ├─ flutter/        # Windows / Android 客户端（设备库、会话页、P2P 连接页、SSH 终端页、设置页、TOFU 弹窗、桥接契约与 Mock、Widget 测试）
 │  └─ apple/          # macOS / iOS 客户端占位（由 Apple 团队维护）
 ├─ go/tailnet/        # M4：tsnet 包装
 ├─ tools/pcap/        # 纯 Rust libpcap 解析与记录层解密工具

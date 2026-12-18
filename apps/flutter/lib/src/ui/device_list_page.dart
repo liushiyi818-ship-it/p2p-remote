@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../bridge/pr_ffi_api.dart';
 import '../models/device.dart';
+import 'p2p_page.dart';
 import 'session_page.dart';
 import 'settings_page.dart';
 import 'ssh_terminal_page.dart';
@@ -194,6 +195,17 @@ class _DeviceListPageState extends State<DeviceListPage> {
       appBar: AppBar(
         title: const Text('p2p-remote 设备库'),
         actions: [
+          IconButton(
+            tooltip: 'P2P 远程连接',
+            icon: const Icon(Icons.hub_outlined),
+            onPressed: () {
+              Navigator.of(context).push(
+                MaterialPageRoute<void>(
+                  builder: (_) => P2pPage(bridge: widget.bridge),
+                ),
+              );
+            },
+          ),
           IconButton(
             tooltip: '客户端设置',
             icon: const Icon(Icons.settings_outlined),
