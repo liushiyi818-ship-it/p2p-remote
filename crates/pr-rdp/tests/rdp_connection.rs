@@ -13,6 +13,7 @@ use ironrdp::cliprdr::pdu::{
     FileContentsResponse, FormatDataRequest, FormatDataResponse, LockDataId,
     OwnedFormatDataResponse,
 };
+use ironrdp::displaycontrol::pdu::DisplayControlMonitorLayout;
 use ironrdp::pdu::rdp::capability_sets::BitmapCodecs;
 use ironrdp_server::{
     BitmapUpdate, CliprdrServerFactory, Credentials, DesktopSize, DisplayContext, DisplayUpdate,
@@ -79,14 +80,22 @@ const CERT_SHA256_HEX: &str = "7a4ce7045d39279d09220975f2016fdd9257bea4a037ff90f
 const USERNAME: &str = "alice";
 const PASSWORD: &str = "s3cret";
 
-struct TestDisplay {
-    updates_rx: Option<mpsc::UnboundedReceiver<DisplayUpdate>>,
+struct TestDisplayState {
+    size: Mutex<DesktopSize>,
+    layout_requests: Mutex<Vec<(u32, u32)>>,
 }
+
+struct TestDisplay {
+    updates_rx: Option<SharedUpdatesRx>,
+    state: Arc<TestDisplayState>,
+}
+
+type SharedUpdatesRx = Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<DisplayUpdate>>>;
 
 struct PendingUpdates;
 
-struct ChannelUpdates {
-    rx: mpsc::UnboundedReceiver<DisplayUpdate>,
+struct SharedUpdates {
+    rx: SharedUpdatesRx,
 }
 
 #[async_trait]
@@ -97,29 +106,34 @@ impl RdpServerDisplayUpdates for PendingUpdates {
 }
 
 #[async_trait]
-impl RdpServerDisplayUpdates for ChannelUpdates {
+impl RdpServerDisplayUpdates for SharedUpdates {
     async fn next_update(&mut self) -> ServerResult<Option<DisplayUpdate>> {
-        Ok(self.rx.recv().await)
+        Ok(self.rx.lock().await.recv().await)
     }
 }
 
 #[async_trait]
 impl RdpServerDisplay for TestDisplay {
     async fn size(&mut self) -> DesktopSize {
-        DesktopSize {
-            width: 1280,
-            height: 720,
-        }
+        *self.state.size.lock().unwrap()
     }
 
     async fn updates(
         &mut self,
         _ctx: DisplayContext,
     ) -> ServerResult<Box<dyn RdpServerDisplayUpdates>> {
-        Ok(match self.updates_rx.take() {
-            Some(rx) => Box::new(ChannelUpdates { rx }),
+        Ok(match &self.updates_rx {
+            Some(rx) => Box::new(SharedUpdates { rx: Arc::clone(rx) }),
             None => Box::new(PendingUpdates),
         })
+    }
+
+    fn request_layout(&mut self, layout: DisplayControlMonitorLayout) {
+        self.state
+            .layout_requests
+            .lock()
+            .unwrap()
+            .push(layout.desktop_size());
     }
 }
 
@@ -280,6 +294,7 @@ struct RunningServer {
     addr: SocketAddr,
     handle: RdpServerHandle,
     task: tokio::task::JoinHandle<()>,
+    display_state: Arc<TestDisplayState>,
 }
 
 impl RunningServer {
@@ -318,9 +333,20 @@ async fn spawn_rdp_server_inner(
     } else {
         builder.with_tls(acceptor)
     };
+    let display_state = Arc::new(TestDisplayState {
+        size: Mutex::new(DesktopSize {
+            width: 1280,
+            height: 720,
+        }),
+        layout_requests: Mutex::new(Vec::new()),
+    });
+    let updates_rx = updates_rx.map(|rx| Arc::new(tokio::sync::Mutex::new(rx)));
     let mut server = builder
         .with_input_handler(RecordingInput { tx: input_tx })
-        .with_display_handler(TestDisplay { updates_rx })
+        .with_display_handler(TestDisplay {
+            updates_rx,
+            state: Arc::clone(&display_state),
+        })
         .with_bitmap_codecs(BitmapCodecs(Vec::new()))
         .with_cliprdr_factory(clipboard_factory)
         .build();
@@ -334,14 +360,21 @@ async fn spawn_rdp_server_inner(
         })
         .unwrap();
     let task = tokio::task::spawn_local(async move {
-        let _ = server.run().await;
+        if let Err(err) = server.run().await {
+            eprintln!("test RDP server ended with error: {err}");
+        }
     });
     let addr = handle
         .local_addr()
         .await
         .unwrap()
         .expect("server should bind an address");
-    RunningServer { addr, handle, task }
+    RunningServer {
+        addr,
+        handle,
+        task,
+        display_state,
+    }
 }
 
 async fn spawn_rdp_server(hybrid: bool) -> RunningServer {
@@ -853,6 +886,179 @@ async fn active_session_exchanges_unicode_clipboard_text() {
             remote_formats.contains(&ClipboardFormatId::CF_UNICODETEXT.value()),
             "client should advertise CF_UNICODETEXT, got {remote_formats:?}"
         );
+        server.stop();
+    })
+    .await;
+}
+
+async fn wait_for_display_control_ready(session: &mut RdpSession) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while session.display_control_ready() != Some(true) {
+        let events = tokio::time::timeout_at(deadline, session.next_events())
+            .await
+            .expect("timed out waiting for Display Control channel readiness")
+            .expect("RDP next_events failed while waiting for Display Control");
+        for event in events {
+            if let RdpSessionEvent::Terminate(reason) = event {
+                panic!("RDP session terminated while waiting for Display Control: {reason}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn active_session_sends_display_control_resize_request() {
+    run_local(async {
+        let (server, _updates_tx, _input_rx) = spawn_active_rdp_server(false).await;
+        let mut cfg = default_config(server.addr);
+        cfg.enable_nla = false;
+        let mut session = RdpSession::new(cfg);
+        session
+            .connect_with_timeout(PASSWORD, Duration::from_secs(15))
+            .await
+            .expect("pinned TLS active-stage connect should succeed");
+
+        wait_for_display_control_ready(&mut session).await;
+        assert_eq!(session.display_control_ready(), Some(true));
+
+        session
+            .resize(1600, 900)
+            .await
+            .expect("DISP resize request should be written to the Display Control channel");
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let requested = server.display_state.layout_requests.lock().unwrap().clone();
+            if requested.contains(&(1600, 900)) {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for server DISP request, got {requested:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        assert!(
+            session.resize(0, 900).await.is_err(),
+            "zero width must be rejected"
+        );
+        assert!(
+            session.resize(100, 900).await.is_err(),
+            "out-of-range width must be rejected by DISP validation"
+        );
+        assert_eq!(session.framebuffer_dimensions(), Some((1280, 720)));
+        server.stop();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn active_session_reactivates_on_server_display_resize() {
+    run_local(async {
+        let (server, updates_tx, mut input_rx) = spawn_active_rdp_server(false).await;
+        let mut cfg = default_config(server.addr);
+        cfg.enable_nla = false;
+        let mut session = RdpSession::new(cfg);
+        let info = session
+            .connect_with_timeout(PASSWORD, Duration::from_secs(15))
+            .await
+            .expect("pinned TLS active-stage connect should succeed");
+        assert_eq!((info.desktop_width, info.desktop_height), (1280, 720));
+        assert_eq!(session.framebuffer_dimensions(), Some((1280, 720)));
+
+        let new_size = DesktopSize {
+            width: 1600,
+            height: 900,
+        };
+        *server.display_state.size.lock().unwrap() = new_size;
+        updates_tx
+            .send(DisplayUpdate::Resize(new_size))
+            .expect("server update channel should be open");
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        let mut resized = None;
+        while resized.is_none() {
+            let events = tokio::time::timeout_at(deadline, session.next_events())
+                .await
+                .expect("timed out waiting for RDP Deactivation-Reactivation")
+                .expect("RDP next_events failed during reactivation");
+            for event in events {
+                match event {
+                    RdpSessionEvent::DesktopResized { width, height } => {
+                        resized = Some((width, height));
+                    }
+                    RdpSessionEvent::Terminate(reason) => {
+                        panic!("RDP session terminated during reactivation: {reason}")
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(resized, Some((1600, 900)));
+        assert_eq!(
+            session.framebuffer_dimensions(),
+            Some((1600, 900)),
+            "framebuffer should switch to the reactivated desktop size"
+        );
+        assert_eq!(session.framebuffer().map(<[u8]>::len), Some(1600 * 900 * 4));
+        assert_eq!(
+            session
+                .connection_info()
+                .map(|info| (info.desktop_width, info.desktop_height)),
+            Some((1600, 900))
+        );
+        assert_eq!(
+            (session.config().width, session.config().height),
+            (1600, 900)
+        );
+        assert!(session.supports_fastpath_input());
+
+        let pixels: Vec<u8> = (0..4u8)
+            .flat_map(|i| [i.wrapping_mul(40), i.wrapping_mul(30), 60 + i, 255])
+            .collect();
+        updates_tx
+            .send(DisplayUpdate::Bitmap(BitmapUpdate {
+                x: 1590,
+                y: 890,
+                width: NonZeroU16::new(2).unwrap(),
+                height: NonZeroU16::new(2).unwrap(),
+                format: PixelFormat::RgbA32,
+                data: pixels.clone().into(),
+                stride: NonZeroUsize::new(8).unwrap(),
+            }))
+            .expect("server update channel should be open after reactivation");
+
+        let region = wait_for_graphics_update(&mut session).await;
+        assert_eq!(
+            (region.left, region.top, region.right, region.bottom),
+            (1590, 890, 1591, 891)
+        );
+        let fb = session.framebuffer().expect("framebuffer should exist");
+        let stride = 1600usize * 4;
+        for row in 0..2usize {
+            for col in 0..2usize {
+                let src = (row * 2 + col) * 4;
+                let dst = (890 + row) * stride + (1590 + col) * 4;
+                assert_eq!(
+                    &fb[dst..dst + 4],
+                    &pixels[src..src + 4],
+                    "reactivated framebuffer pixel ({col}, {row}) mismatch"
+                );
+            }
+        }
+
+        session
+            .send_input(&InputEvent::PointerMove { x: 1500, y: 800 })
+            .await
+            .expect("input should be forwarded after reactivation");
+        match next_record(&mut input_rx).await {
+            RecordedInput::Mouse(MouseEvent::Move { x, y }) => {
+                assert_eq!((x, y), (1500, 800));
+            }
+            other => panic!("expected pointer move after reactivation, got {other:?}"),
+        }
+
         server.stop();
     })
     .await;

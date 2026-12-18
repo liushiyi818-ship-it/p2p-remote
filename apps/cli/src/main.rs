@@ -590,8 +590,8 @@ async fn main() -> anyhow::Result<()> {
                         RdpSessionEvent::Terminate(reason) => anyhow::bail!(
                             "RDP server terminated session after {received}/{frames} frame(s): {reason}"
                         ),
-                        RdpSessionEvent::DeactivateAll => anyhow::bail!(
-                            "RDP server requested deactivation/reactivation (not yet supported)"
+                        RdpSessionEvent::DesktopResized { width, height } => println!(
+                            "RDP desktop resized to {width}x{height}"
                         ),
                         RdpSessionEvent::LogonComplete => println!("RDP logon complete"),
                         RdpSessionEvent::SessionId(id) => println!("RDP session id: {id}"),

@@ -17,11 +17,16 @@ use ironrdp::cliprdr::pdu::{
     OwnedFormatDataResponse,
 };
 use ironrdp::cliprdr::CliprdrClient;
+use ironrdp::connector::connection_activation::{
+    ConnectionActivationFactory, ConnectionActivationState,
+};
 use ironrdp::connector::{
     AudioPlaybackMode, BitmapConfig, ClientConnector, Config as ConnectorConfig, Credentials,
     DesktopSize, ServerName,
 };
-use ironrdp::core::{decode, encode_vec};
+use ironrdp::core::{decode, encode_vec, WriteBuf};
+use ironrdp::displaycontrol::client::DisplayControlClient;
+use ironrdp::dvc::DrdynvcClient;
 use ironrdp::graphics::image_processing::PixelFormat;
 use ironrdp::input::{
     Database as InputDatabase, MouseButton as RdpMouseButton, MousePosition,
@@ -199,7 +204,11 @@ pub enum RdpSessionEvent {
     ClipboardText {
         text: String,
     },
-    DeactivateAll,
+    /// 服务端发起 Deactivation-Reactivation 后，自动重激活完成并切换到新桌面尺寸。
+    DesktopResized {
+        width: u16,
+        height: u16,
+    },
     Terminate(String),
 }
 
@@ -361,6 +370,7 @@ pub struct RdpSession {
     input: InputDatabase,
     clipboard: Option<Arc<Mutex<ClipboardShared>>>,
     fastpath_input_supported: bool,
+    activation_factory: Option<ConnectionActivationFactory>,
 }
 
 impl fmt::Debug for RdpSession {
@@ -387,6 +397,7 @@ impl RdpSession {
             input: InputDatabase::new(),
             clipboard: None,
             fastpath_input_supported: false,
+            activation_factory: None,
         }
     }
 
@@ -419,6 +430,13 @@ impl RdpSession {
     /// 服务端是否允许发送 Fast-Path 输入事件。
     pub fn supports_fastpath_input(&self) -> bool {
         self.fastpath_input_supported
+    }
+
+    /// Display Control 动态通道是否已收到服务端能力集并可发送分辨率调整请求。
+    pub fn display_control_ready(&self) -> Option<bool> {
+        self.active_stage
+            .as_ref()
+            .and_then(ActiveStage::display_control_ready)
     }
 
     /// 读取并处理服务端下一条 PDU，返回图形/指针/会话事件。
@@ -509,7 +527,14 @@ impl RdpSession {
                     events.push(RdpSessionEvent::SessionId(id));
                 }
                 ActiveStageOutput::DeactivateAll => {
-                    events.push(RdpSessionEvent::DeactivateAll);
+                    let (width, height) = match self.reactivate_after_deactivate().await {
+                        Ok(size) => size,
+                        Err(err) => {
+                            self.clear_active();
+                            return Err(err);
+                        }
+                    };
+                    events.push(RdpSessionEvent::DesktopResized { width, height });
                 }
                 ActiveStageOutput::Terminate(reason) => {
                     terminated = true;
@@ -775,6 +800,7 @@ impl RdpSession {
         self.input = InputDatabase::new();
         self.clipboard = None;
         self.fastpath_input_supported = false;
+        self.activation_factory = None;
     }
 
     /// 在已有异步流上执行初始 X.224 协商并记录服务端选定的安全协议。
@@ -793,16 +819,109 @@ impl RdpSession {
         }
     }
 
-    /// 请求动态分辨率调整（M2-1 接入 IronRDP DISP 通道后启用）。
-    pub fn resize(&mut self, width: u16, height: u16) -> Result<()> {
+    /// 通过 Display Control 动态通道（MS-RDPEDISP）请求调整远端分辨率。
+    ///
+    /// 需会话已连接且 Display Control 通道已就绪；服务端随后发起 Deactivation-Reactivation，
+    /// 完成后 `next_events` 返回 [`RdpSessionEvent::DesktopResized`] 并切换到新帧缓冲尺寸。
+    pub async fn resize(&mut self, width: u16, height: u16) -> Result<()> {
         if width == 0 || height == 0 {
             return Err(CoreError::Protocol(
                 "RDP resolution must be non-zero".into(),
             ));
         }
-        self.config.width = width;
-        self.config.height = height;
-        Ok(())
+        if !self.is_connected() || self.active_stage.is_none() {
+            return Err(CoreError::Protocol("RDP session is not active".into()));
+        }
+        let frame = {
+            let stage = self.active_stage.as_mut().expect("checked active stage");
+            match stage.encode_resize(u32::from(width), u32::from(height), None, None) {
+                Some(Ok(frame)) => frame,
+                Some(Err(err)) => {
+                    return Err(CoreError::Protocol(format!(
+                        "RDP display control resize failed: {err}"
+                    )))
+                }
+                None => {
+                    return Err(CoreError::Protocol(
+                        "RDP Display Control channel is not ready".into(),
+                    ))
+                }
+            }
+        };
+        self.write_frame(&frame).await
+    }
+
+    /// 收到 Server Deactivate All 后执行完整的 Deactivation-Reactivation 序列。
+    async fn reactivate_after_deactivate(&mut self) -> Result<(u16, u16)> {
+        let factory = self
+            .activation_factory
+            .as_ref()
+            .ok_or_else(|| CoreError::Protocol("RDP reactivation factory is not available".into()))?
+            .clone();
+        let mut sequence = factory.create();
+        let mut buf = WriteBuf::new();
+        loop {
+            match sequence.connection_activation_state() {
+                ConnectionActivationState::Finalized {
+                    desktop_size,
+                    share_id,
+                    input_flags,
+                    static_channel_chunk_size,
+                    enable_server_pointer,
+                    pointer_software_rendering,
+                    ..
+                } => {
+                    let stage = self
+                        .active_stage
+                        .as_mut()
+                        .ok_or_else(|| CoreError::Protocol("RDP session is not active".into()))?;
+                    let reactivated = stage.reactivate(
+                        sequence.io_channel_id(),
+                        sequence.user_channel_id(),
+                        share_id,
+                        enable_server_pointer,
+                        pointer_software_rendering,
+                        static_channel_chunk_size,
+                    );
+                    if !reactivated {
+                        return Err(CoreError::Protocol(format!(
+                            "RDP reactivation rejected static channel chunk size {static_channel_chunk_size}"
+                        )));
+                    }
+                    let width = desktop_size.width;
+                    let height = desktop_size.height;
+                    self.image = Some(DecodedImage::new(PixelFormat::RgbA32, width, height));
+                    self.fastpath_input_supported = input_flags
+                        .intersects(InputFlags::FASTPATH_INPUT | InputFlags::FASTPATH_INPUT_2);
+                    if let Some(info) = self.connection_info.as_mut() {
+                        info.desktop_width = width;
+                        info.desktop_height = height;
+                    }
+                    self.config.width = width;
+                    self.config.height = height;
+                    return Ok((width, height));
+                }
+                ConnectionActivationState::Redirected { redirection } => {
+                    return Err(CoreError::Protocol(format!(
+                        "RDP server requested redirection during reactivation (session {})",
+                        redirection.session_id
+                    )));
+                }
+                ConnectionActivationState::Consumed => {
+                    return Err(CoreError::Protocol(
+                        "RDP reactivation sequence is already consumed".into(),
+                    ));
+                }
+                _ => {}
+            }
+            let framed = self
+                .framed
+                .as_mut()
+                .ok_or_else(|| CoreError::Protocol("RDP session is not connected".into()))?;
+            ironrdp_tokio::single_sequence_step(framed, &mut sequence, &mut buf)
+                .await
+                .map_err(|err| rdp_error("deactivation-reactivation", &err))?;
+        }
     }
 
     /// 建立真实 RDP 连接：X.224 协商 → TLS（严格校验或指纹固定）→ NLA/CredSSP（可选）→ 能力交换与激活。
@@ -844,6 +963,10 @@ impl RdpSession {
 
         let mut connector =
             ClientConnector::new(self.build_connector_config(password), client_addr);
+        connector = connector.with_static_channel(
+            DrdynvcClient::new()
+                .with_dynamic_channel(DisplayControlClient::new(|_| Ok(Vec::new()))),
+        );
         let mut clipboard = None;
         if self.config.enable_clipboard {
             let shared = Arc::new(Mutex::new(ClipboardShared::default()));
@@ -916,6 +1039,7 @@ impl RdpSession {
         self.input = InputDatabase::new();
         self.clipboard = clipboard;
         self.fastpath_input_supported = fastpath_input_supported;
+        self.activation_factory = Some(result.activation_factory);
         Ok(info)
     }
 
@@ -1359,10 +1483,13 @@ mod tests {
         assert_eq!(decoded.0.protocol, req.protocol);
 
         let mut session = RdpSession::new(cfg);
-        session.resize(2560, 1440).unwrap();
-        assert_eq!(session.config().width, 2560);
-        assert_eq!(session.config().height, 1440);
-        assert!(session.resize(0, 1080).is_err());
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            assert!(session.resize(0, 1080).await.is_err());
+            assert!(session.resize(2560, 1440).await.is_err());
+            assert_eq!(session.config().width, 1920);
+            assert_eq!(session.config().height, 1080);
+        });
     }
 
     #[test]
