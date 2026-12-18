@@ -134,6 +134,35 @@ enum Commands {
         #[arg(long, default_value_t = 10)]
         timeout_secs: u64,
     },
+    /// 通过 SSH 打开 SFTP 子系统并列出远端目录（真实服务端联调）
+    SftpLs {
+        /// 主机名或 IP
+        host: String,
+        /// 登录用户名
+        #[arg(short, long)]
+        user: String,
+        /// SSH 端口
+        #[arg(short, long, default_value_t = DEFAULT_SSH_PORT)]
+        port: u16,
+        /// 私钥文件路径（提供时使用公钥认证，否则读取密码环境变量）
+        #[arg(long)]
+        key_file: Option<PathBuf>,
+        /// 从该环境变量读取密码（不落盘、不出现在命令行历史）
+        #[arg(long, default_value = "SSH_PASSWORD")]
+        password_env: String,
+        /// 从该环境变量读取私钥口令（可选）
+        #[arg(long)]
+        key_passphrase_env: Option<String>,
+        /// SSH 主机公钥 SHA-256 固定指纹（64 位十六进制，可逗号分隔）
+        #[arg(long = "host-key-sha256", value_delimiter = ',')]
+        host_key_sha256: Vec<String>,
+        /// 远端目录路径
+        #[arg(default_value = "/")]
+        path: String,
+        /// 连接/认证超时（秒）
+        #[arg(long, default_value_t = 10)]
+        timeout_secs: u64,
+    },
     /// 管理本地持久化设备库（JSON，零明文凭据）
     Devices {
         #[command(subcommand)]
@@ -268,6 +297,86 @@ fn parse_sha256_values(values: &[String], label: &str) -> anyhow::Result<Vec<[u8
 
 fn format_hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+struct SshConnectionParams {
+    host: String,
+    user: String,
+    port: u16,
+    key_file: Option<PathBuf>,
+    password_env: String,
+    key_passphrase_env: Option<String>,
+    host_key_sha256: Vec<String>,
+    timeout_secs: u64,
+}
+
+async fn connect_ssh_client(params: SshConnectionParams) -> anyhow::Result<SshClient> {
+    let addr = resolve_addr(&params.host, params.port)?;
+    let auth = match params.key_file {
+        Some(path) => {
+            let passphrase = match params.key_passphrase_env {
+                Some(env_name) => Some(
+                    std::env::var(&env_name)
+                        .with_context(|| format!("failed to read key passphrase env {env_name}"))?,
+                ),
+                None => None,
+            };
+            match passphrase {
+                Some(passphrase) => SshAuth::public_key_file_with_passphrase(path, passphrase),
+                None => SshAuth::public_key_file(path),
+            }
+        }
+        None => {
+            let password = std::env::var(&params.password_env).with_context(|| {
+                format!(
+                    "set {} to the SSH password (or pass --key-file)",
+                    params.password_env
+                )
+            })?;
+            SshAuth::password(password)
+        }
+    };
+    let pins = parse_sha256_values(&params.host_key_sha256, "--host-key-sha256")?;
+    let verify_host_key = move |key: &pr_ssh::SshServerKey| {
+        let fingerprint = key.fingerprint_sha256_hex();
+        if pins.is_empty() {
+            return Err(CoreError::Auth(format!(
+                "SSH host key {} ({}, OpenSSH {}); verify and retry with --host-key-sha256 {fingerprint}",
+                fingerprint,
+                key.algorithm(),
+                key.openssh_fingerprint()
+            )));
+        }
+        if pins.contains(&key.fingerprint_sha256()) {
+            Ok(())
+        } else {
+            Err(CoreError::Auth(format!(
+                "SSH host key fingerprint mismatch: {fingerprint}"
+            )))
+        }
+    };
+    let mut config = SshConfig::default_terminal(&params.host, &params.user);
+    config.port = params.port;
+    let timeout = Duration::from_secs(params.timeout_secs.max(1));
+    info!(host = %params.host, %addr, user = %params.user, "connecting SSH server");
+    let client = SshClient::connect_with_timeout(addr, config, auth, verify_host_key, timeout)
+        .await
+        .with_context(|| {
+            format!(
+                "SSH connect/auth failed for {}:{}",
+                params.host, params.port
+            )
+        })?;
+    let key = client.server_key();
+    println!(
+        "SSH Connect OK -> {}:{}, host_key={}, OpenSSH={}, SHA256={}",
+        params.host,
+        params.port,
+        key.algorithm(),
+        key.openssh_fingerprint(),
+        key.fingerprint_sha256_hex()
+    );
+    Ok(client)
 }
 
 fn parse_forward_spec(spec: &str) -> anyhow::Result<TunnelSpec> {
@@ -495,63 +604,17 @@ async fn main() -> anyhow::Result<()> {
             forward,
             timeout_secs,
         } => {
-            let addr = resolve_addr(&host, port)?;
-            let auth = match key_file {
-                Some(path) => {
-                    let passphrase = match key_passphrase_env {
-                        Some(env_name) => Some(std::env::var(&env_name).with_context(|| {
-                            format!("failed to read key passphrase env {env_name}")
-                        })?),
-                        None => None,
-                    };
-                    match passphrase {
-                        Some(passphrase) => {
-                            SshAuth::public_key_file_with_passphrase(path, passphrase)
-                        }
-                        None => SshAuth::public_key_file(path),
-                    }
-                }
-                None => {
-                    let password = std::env::var(&password_env).with_context(|| {
-                        format!("set {password_env} to the SSH password (or pass --key-file)")
-                    })?;
-                    SshAuth::password(password)
-                }
-            };
-            let pins = parse_sha256_values(&host_key_sha256, "--host-key-sha256")?;
-            let verify_host_key = move |key: &pr_ssh::SshServerKey| {
-                let fingerprint = key.fingerprint_sha256_hex();
-                if pins.is_empty() {
-                    return Err(CoreError::Auth(format!(
-                        "SSH host key {} ({}, OpenSSH {}); verify and retry with --host-key-sha256 {fingerprint}",
-                        fingerprint,
-                        key.algorithm(),
-                        key.openssh_fingerprint()
-                    )));
-                }
-                if pins.contains(&key.fingerprint_sha256()) {
-                    Ok(())
-                } else {
-                    Err(CoreError::Auth(format!(
-                        "SSH host key fingerprint mismatch: {fingerprint}"
-                    )))
-                }
-            };
-            let mut config = SshConfig::default_terminal(&host, &user);
-            config.port = port;
-            let timeout = Duration::from_secs(timeout_secs.max(1));
-            info!(%host, %addr, %user, "connecting SSH server");
-            let client =
-                SshClient::connect_with_timeout(addr, config, auth, verify_host_key, timeout)
-                    .await
-                    .with_context(|| format!("SSH connect/auth failed for {host}:{port}"))?;
-            let key = client.server_key();
-            println!(
-                "SSH Connect OK -> {host}:{port}, host_key={}, OpenSSH={}, SHA256={}",
-                key.algorithm(),
-                key.openssh_fingerprint(),
-                key.fingerprint_sha256_hex()
-            );
+            let client = connect_ssh_client(SshConnectionParams {
+                host: host.clone(),
+                user,
+                port,
+                key_file,
+                password_env,
+                key_passphrase_env,
+                host_key_sha256,
+                timeout_secs,
+            })
+            .await?;
             if let Some(command) = command {
                 let output = client.run_command(&command).await?;
                 print!("{}", String::from_utf8_lossy(&output.stdout));
@@ -581,6 +644,47 @@ async fn main() -> anyhow::Result<()> {
                     server.close().await;
                 }
             }
+            client.disconnect().await?;
+        }
+        Commands::SftpLs {
+            host,
+            user,
+            port,
+            key_file,
+            password_env,
+            key_passphrase_env,
+            host_key_sha256,
+            path,
+            timeout_secs,
+        } => {
+            let client = connect_ssh_client(SshConnectionParams {
+                host: host.clone(),
+                user,
+                port,
+                key_file,
+                password_env,
+                key_passphrase_env,
+                host_key_sha256,
+                timeout_secs,
+            })
+            .await?;
+            let mut sftp = client
+                .open_sftp()
+                .await
+                .with_context(|| format!("failed to open SFTP subsystem on {host}:{port}"))?;
+            let canonical = sftp.canonicalize(&path).await?;
+            let mut entries = sftp.list_dir(&canonical).await?;
+            entries.sort_by(|a, b| a.name.cmp(&b.name));
+            println!(
+                "SFTP List OK -> {host}:{port} {}, entries={}",
+                canonical,
+                entries.len()
+            );
+            for entry in entries {
+                let kind = if entry.is_dir { "d" } else { "-" };
+                println!("{kind}\t{}\t{}", entry.size_bytes, entry.name);
+            }
+            sftp.close().await?;
             client.disconnect().await?;
         }
         Commands::Devices { action } => match action {

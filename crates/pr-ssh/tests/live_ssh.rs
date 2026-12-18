@@ -7,7 +7,8 @@
 //! ```
 //!
 //! 可选环境变量：`PRDESK_SSH_PORT`（默认 22）、`PRDESK_SSH_KEY_FILE`（配合可选
-//! `PRDESK_SSH_KEY_PASSPHRASE` 使用公钥认证）、`PRDESK_SSH_COMMAND`（默认 `uname -a`）。
+//! `PRDESK_SSH_KEY_PASSPHRASE` 使用公钥认证）、`PRDESK_SSH_COMMAND`（默认 `uname -a`）、
+//! `PRDESK_SSH_SFTP_PATH`（设置后额外打开 SFTP 子系统并列举该远端目录）。
 
 use std::net::ToSocketAddrs;
 use std::time::Duration;
@@ -84,6 +85,32 @@ async fn ssh_live_connect_and_run_command() {
     eprintln!("stderr: {}", String::from_utf8_lossy(&output.stderr));
     println!("exit_status: {:?}", output.exit_status);
     assert_eq!(output.exit_status, Some(0));
+
+    if let Ok(sftp_path) = std::env::var("PRDESK_SSH_SFTP_PATH") {
+        let mut sftp = client
+            .open_sftp()
+            .await
+            .expect("open SFTP subsystem failed");
+        let canonical = sftp
+            .canonicalize(&sftp_path)
+            .await
+            .expect("SFTP canonicalize failed");
+        let mut entries = sftp
+            .list_dir(&canonical)
+            .await
+            .expect("SFTP list_dir failed");
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
+        println!("SFTP list {canonical}: {} entries", entries.len());
+        for entry in entries {
+            println!(
+                "{}\t{}\t{}",
+                if entry.is_dir { "d" } else { "-" },
+                entry.size_bytes,
+                entry.name
+            );
+        }
+        sftp.close().await.expect("SFTP close failed");
+    }
 
     client.disconnect().await.expect("SSH disconnect failed");
 }

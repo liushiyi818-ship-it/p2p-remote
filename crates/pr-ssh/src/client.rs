@@ -518,6 +518,20 @@ impl SshClient {
         })
     }
 
+    /// 打开 `sftp` 子系统通道并完成 SFTP v3 版本交换。
+    pub async fn open_sftp(&self) -> Result<crate::SftpClient> {
+        let mut channel = {
+            let handle = self.handle.lock().await;
+            handle.channel_open_session().await.map_err(ssh_err)?
+        };
+        channel
+            .request_subsystem(true, "sftp")
+            .await
+            .map_err(ssh_err)?;
+        wait_channel_success(&mut channel, "sftp subsystem request").await?;
+        crate::SftpClient::open(channel).await
+    }
+
     /// 打开 direct-tcpip 通道并把本地 TCP 流与远端目标双向桥接（VNC-over-SSH 核心）。
     pub async fn forward_tcp_stream(
         &self,
