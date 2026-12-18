@@ -9,8 +9,9 @@ rust-version.workspace = true
 pr-core.workspace = true
 tokio.workspace = true
 serde.workspace = true
+sha1.workspace = true
 sha2.workspace = true
-ironrdp = { version = "0.18", default-features = false, features = ["core", "pdu", "connector", "session", "input", "graphics", "cliprdr", "dvc", "displaycontrol", "rdpsnd"] }
+ironrdp = { version = "0.18", default-features = false, features = ["core", "pdu", "connector", "session", "input", "graphics", "cliprdr", "dvc", "displaycontrol", "rdpsnd", "rdpei"] }
 ironrdp-egfx = "0.5"
 ironrdp-tls = { version = "0.3", default-features = false, features = ["rustls-ring"] }
 ironrdp-tokio = { version = "0.13", default-features = false }

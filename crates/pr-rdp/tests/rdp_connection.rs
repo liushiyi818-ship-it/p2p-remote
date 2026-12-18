@@ -23,16 +23,20 @@ use ironrdp_egfx::decode::{DecodedFrame, DecoderResult, H264Decoder};
 use ironrdp_egfx::pdu::{Avc420Region, CapabilitiesAdvertisePdu, CapabilitySet};
 use ironrdp_egfx::server::{GraphicsPipelineHandler, GraphicsPipelineServer};
 use ironrdp_server::{
-    BitmapUpdate, CliprdrServerFactory, Credentials, DesktopSize, DisplayContext, DisplayUpdate,
-    EgfxServerMessage, GfxContext, GfxDvcBridge, GfxServerFactory, GfxServerHandle, KeyboardEvent,
-    MouseButton as ServerMouseButton, MouseEvent, PixelFormat, RdpServer, RdpServerDisplay,
-    RdpServerDisplayUpdates, RdpServerHandle, RdpServerInputHandler, RdpsndServerMessage,
-    RdpsndTransport, ServerEvent, ServerEventSender, ServerResult, SoundServerFactory,
-    TlsIdentityCtx,
+    BitmapUpdate, CliprdrServerFactory, Credentials, CsReadyPdu, DesktopSize, DisplayContext,
+    DisplayUpdate, EgfxServerMessage, GfxContext, GfxDvcBridge, GfxServerFactory, GfxServerHandle,
+    KeyboardEvent, MouseButton as ServerMouseButton, MouseEvent, PenContactFlags, PenEventPdu,
+    PixelFormat, RdpInputProtocolVersion, RdpServer, RdpServerDisplay, RdpServerDisplayUpdates,
+    RdpServerHandle, RdpServerInputHandler, RdpeiHandler, RdpeiServer, RdpeiServerFactory,
+    RdpsndServerMessage, RdpsndTransport, ServerEvent, ServerEventSender, ServerResult,
+    SoundServerFactory, TlsIdentityCtx, TouchContactFlags, TouchEventPdu,
 };
 use ironrdp_svc::ChannelFlags;
 use pr_core::{CoreError, InputEvent};
-use pr_rdp::{RdpAudioFormat, RdpConfig, RdpRect, RdpSession, RdpSessionEvent};
+use pr_rdp::{
+    RdpAudioFormat, RdpConfig, RdpConnectProgress, RdpContactPhase, RdpEndReason, RdpPenEvent,
+    RdpRect, RdpSession, RdpSessionEvent, RdpTouchEvent,
+};
 use tokio::sync::mpsc;
 
 const CERT_PEM: &str = "-----BEGIN CERTIFICATE-----
@@ -87,6 +91,7 @@ Y0+c1Qil7gfSX5eIYRFv3e8=
 ";
 
 const CERT_SHA256_HEX: &str = "7a4ce7045d39279d09220975f2016fdd9257bea4a037ff90f37a68c12b48c686";
+const CERT_SHA1_HEX: &str = "c529ce4ea7ef3838da09b19c0ed08ae5826ba789";
 const USERNAME: &str = "alice";
 const PASSWORD: &str = "s3cret";
 
@@ -590,6 +595,48 @@ async fn wait_for_wave_confirm(state: &TestSoundState) {
     }
 }
 
+#[derive(Default)]
+struct TestRdpeiState {
+    cs_ready: Mutex<Vec<CsReadyPdu>>,
+    touch: Mutex<Vec<TouchEventPdu>>,
+    pen: Mutex<Vec<PenEventPdu>>,
+}
+
+struct TestRdpeiHandler {
+    state: Arc<TestRdpeiState>,
+}
+
+impl RdpeiHandler for TestRdpeiHandler {
+    fn cs_ready(&mut self, pdu: CsReadyPdu) {
+        self.state.cs_ready.lock().unwrap().push(pdu);
+    }
+
+    fn touch(&mut self, pdu: TouchEventPdu) {
+        self.state.touch.lock().unwrap().push(pdu);
+    }
+
+    fn pen(&mut self, pdu: PenEventPdu) {
+        self.state.pen.lock().unwrap().push(pdu);
+    }
+}
+
+struct TestRdpeiFactory {
+    state: Arc<TestRdpeiState>,
+}
+
+impl ServerEventSender for TestRdpeiFactory {
+    fn set_sender(&mut self, _sender: mpsc::UnboundedSender<ServerEvent>) {}
+}
+
+impl RdpeiServerFactory for TestRdpeiFactory {
+    fn build_server(&self) -> RdpeiServer {
+        RdpeiServer::new(Box::new(TestRdpeiHandler {
+            state: Arc::clone(&self.state),
+        }))
+        .with_protocol_version(RdpInputProtocolVersion::V300)
+    }
+}
+
 struct RunningServer {
     addr: SocketAddr,
     handle: RdpServerHandle,
@@ -623,6 +670,7 @@ async fn spawn_rdp_server_inner(
     clipboard_factory: Option<Box<dyn CliprdrServerFactory>>,
     gfx_factory: Option<Box<dyn GfxServerFactory>>,
     sound_factory: Option<Box<dyn SoundServerFactory>>,
+    rdpei_factory: Option<Box<dyn RdpeiServerFactory>>,
 ) -> RunningServer {
     let (dir, cert_path, key_path) = temp_cert_paths();
     let identity = TlsIdentityCtx::init_from_paths(&cert_path, &key_path).unwrap();
@@ -653,6 +701,7 @@ async fn spawn_rdp_server_inner(
         .with_cliprdr_factory(clipboard_factory)
         .with_gfx_factory(gfx_factory)
         .with_sound_factory(sound_factory)
+        .with_rdpei_factory(rdpei_factory)
         .build();
 
     let handle = server.handle().clone();
@@ -682,7 +731,7 @@ async fn spawn_rdp_server_inner(
 }
 
 async fn spawn_rdp_server(hybrid: bool) -> RunningServer {
-    spawn_rdp_server_inner(hybrid, None, None, None, None, None).await
+    spawn_rdp_server_inner(hybrid, None, None, None, None, None, None).await
 }
 
 async fn spawn_active_rdp_server(
@@ -694,8 +743,16 @@ async fn spawn_active_rdp_server(
 ) {
     let (updates_tx, updates_rx) = mpsc::unbounded_channel();
     let (input_tx, input_rx) = mpsc::unbounded_channel();
-    let server =
-        spawn_rdp_server_inner(hybrid, Some(updates_rx), Some(input_tx), None, None, None).await;
+    let server = spawn_rdp_server_inner(
+        hybrid,
+        Some(updates_rx),
+        Some(input_tx),
+        None,
+        None,
+        None,
+        None,
+    )
+    .await;
     (server, updates_tx, input_rx)
 }
 
@@ -705,7 +762,7 @@ async fn spawn_egfx_rdp_server() -> (RunningServer, Arc<TestGfxState>) {
         state: Arc::clone(&state),
     };
     let server =
-        spawn_rdp_server_inner(false, None, None, None, Some(Box::new(factory)), None).await;
+        spawn_rdp_server_inner(false, None, None, None, Some(Box::new(factory)), None, None).await;
     (server, state)
 }
 
@@ -731,7 +788,17 @@ async fn spawn_sound_rdp_server(
         sender: None,
     };
     let server =
-        spawn_rdp_server_inner(false, None, None, None, None, Some(Box::new(factory))).await;
+        spawn_rdp_server_inner(false, None, None, None, None, Some(Box::new(factory)), None).await;
+    (server, state)
+}
+
+async fn spawn_rdpei_rdp_server() -> (RunningServer, Arc<TestRdpeiState>) {
+    let state = Arc::new(TestRdpeiState::default());
+    let factory = TestRdpeiFactory {
+        state: Arc::clone(&state),
+    };
+    let server =
+        spawn_rdp_server_inner(false, None, None, None, None, None, Some(Box::new(factory))).await;
     (server, state)
 }
 
@@ -761,6 +828,9 @@ async fn tls_pinned_connect_succeeds_and_reports_certificate() {
             .await
             .expect("pinned TLS connect should succeed");
         assert_eq!(info.tls_server_cert_sha256, CERT_SHA256_HEX);
+        assert_eq!(info.tls_server_certificate.sha256, CERT_SHA256_HEX);
+        assert_eq!(info.tls_server_certificate.sha1, CERT_SHA1_HEX);
+        assert_eq!(info.tls_server_certificate.name, "localhost");
         assert_eq!((info.desktop_width, info.desktop_height), (1280, 720));
         assert!(!info.kerberos_authenticated);
         assert!(session.is_connected());
@@ -830,10 +900,15 @@ async fn tls_without_pin_rejects_untrusted_self_signed_certificate() {
                     message.contains(CERT_SHA256_HEX),
                     "strict TLS error should suggest TOFU fingerprint: {message}"
                 );
+                assert!(
+                    message.contains(CERT_SHA1_HEX) && message.contains("localhost"),
+                    "strict TLS error should include SHA-1 and subject CN: {message}"
+                );
             }
             other => panic!("expected CoreError::Protocol, got {other:?}"),
         }
         assert!(!session.is_connected());
+        assert_eq!(session.last_end_reason(), Some(&RdpEndReason::Tls));
         server.stop();
     })
     .await;
@@ -888,6 +963,7 @@ async fn hybrid_nla_wrong_password_is_rejected() {
             "expected CoreError::Auth, got {err:?}"
         );
         assert!(!session.is_connected());
+        assert_eq!(session.last_end_reason(), Some(&RdpEndReason::Login));
         server.stop();
     })
     .await;
@@ -1153,7 +1229,8 @@ async fn active_session_exchanges_unicode_clipboard_text() {
             sender: None,
         };
         let server =
-            spawn_rdp_server_inner(false, None, None, Some(Box::new(factory)), None, None).await;
+            spawn_rdp_server_inner(false, None, None, Some(Box::new(factory)), None, None, None)
+                .await;
         let mut cfg = default_config(server.addr);
         cfg.enable_nla = false;
         cfg.enable_clipboard = true;
@@ -1776,4 +1853,548 @@ async fn active_session_decodes_static_rdpsnd_audio() {
 #[tokio::test]
 async fn active_session_decodes_dynamic_audio_playback_channel() {
     run_local(exercise_audio_playback(RdpsndTransport::Dynamic)).await;
+}
+
+async fn wait_for_rdpei_ready(session: &mut RdpSession) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let state = session.rdpei_state();
+        if state.available && state.ready && state.touch {
+            assert!(state.pen, "V300 RDPEI channel should allow pen input");
+            assert!(!state.multipen);
+            assert!(!state.suspended);
+            return;
+        }
+        tokio::time::timeout_at(deadline, session.next_events())
+            .await
+            .expect("timed out waiting for RDPEI channel readiness")
+            .expect("next_events failed while waiting for RDPEI");
+    }
+}
+
+async fn wait_for_server_rdpei(
+    state: &TestRdpeiState,
+    predicate: impl Fn(&TestRdpeiState) -> bool,
+) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !predicate(state) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for RDPEI PDU on server"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
+async fn rdpei_touch_events_and_release_reach_server() {
+    run_local(async {
+        let (server, state) = spawn_rdpei_rdp_server().await;
+        let mut cfg = default_config(server.addr);
+        cfg.enable_nla = false;
+        let mut session = RdpSession::new(cfg);
+        session
+            .connect_with_timeout(PASSWORD, Duration::from_secs(15))
+            .await
+            .expect("connect with RDPEI channel enabled");
+        wait_for_rdpei_ready(&mut session).await;
+
+        wait_for_server_rdpei(&state, |s| !s.cs_ready.lock().unwrap().is_empty()).await;
+        {
+            let ready = state.cs_ready.lock().unwrap();
+            assert_eq!(ready[0].max_touch_contacts, 10);
+            assert_eq!(ready[0].protocol_version, RdpInputProtocolVersion::V300);
+        }
+
+        session
+            .send_touch_event(&[RdpTouchEvent {
+                id: 1,
+                phase: RdpContactPhase::Down,
+                x: 100,
+                y: 200,
+            }])
+            .await
+            .expect("send touch down");
+        wait_for_server_rdpei(&state, |s| s.touch.lock().unwrap().len() == 1).await;
+        {
+            let pdus = state.touch.lock().unwrap();
+            let contacts = &pdus[0].frames[0].contacts;
+            assert_eq!(contacts.len(), 1);
+            assert_eq!(contacts[0].contact_id, 1);
+            assert_eq!((contacts[0].x, contacts[0].y), (100, 200));
+            assert_eq!(
+                contacts[0].contact_flags,
+                TouchContactFlags::DOWN | TouchContactFlags::INRANGE | TouchContactFlags::INCONTACT
+            );
+        }
+
+        // 第二个接触按下时，未变化的第一根手指应被重述为 UPDATE|INRANGE|INCONTACT。
+        session
+            .send_touch_event(&[RdpTouchEvent {
+                id: 2,
+                phase: RdpContactPhase::Down,
+                x: 300,
+                y: 400,
+            }])
+            .await
+            .expect("send second touch down");
+        wait_for_server_rdpei(&state, |s| s.touch.lock().unwrap().len() == 2).await;
+        {
+            let pdus = state.touch.lock().unwrap();
+            let contacts = &pdus[1].frames[0].contacts;
+            assert_eq!(contacts.len(), 2);
+            let first = contacts.iter().find(|c| c.contact_id == 1).unwrap();
+            assert_eq!((first.x, first.y), (100, 200));
+            assert_eq!(
+                first.contact_flags,
+                TouchContactFlags::UPDATE
+                    | TouchContactFlags::INRANGE
+                    | TouchContactFlags::INCONTACT
+            );
+            let second = contacts.iter().find(|c| c.contact_id == 2).unwrap();
+            assert_eq!((second.x, second.y), (300, 400));
+            assert_eq!(
+                second.contact_flags,
+                TouchContactFlags::DOWN | TouchContactFlags::INRANGE | TouchContactFlags::INCONTACT
+            );
+        }
+
+        // Up 使用该接触最后记录的位置（忽略事件中的 999,999）。
+        session
+            .send_touch_event(&[RdpTouchEvent {
+                id: 1,
+                phase: RdpContactPhase::Up,
+                x: 999,
+                y: 999,
+            }])
+            .await
+            .expect("send touch up");
+        wait_for_server_rdpei(&state, |s| s.touch.lock().unwrap().len() == 3).await;
+        {
+            let pdus = state.touch.lock().unwrap();
+            let contacts = &pdus[2].frames[0].contacts;
+            assert_eq!(contacts.len(), 2);
+            let first = contacts.iter().find(|c| c.contact_id == 1).unwrap();
+            assert_eq!((first.x, first.y), (100, 200));
+            assert_eq!(first.contact_flags, TouchContactFlags::UP);
+            let second = contacts.iter().find(|c| c.contact_id == 2).unwrap();
+            assert_eq!(
+                second.contact_flags,
+                TouchContactFlags::UPDATE
+                    | TouchContactFlags::INRANGE
+                    | TouchContactFlags::INCONTACT
+            );
+        }
+
+        // Cancel 结束第二根手指。
+        session
+            .send_touch_event(&[RdpTouchEvent {
+                id: 2,
+                phase: RdpContactPhase::Cancel,
+                x: 0,
+                y: 0,
+            }])
+            .await
+            .expect("send touch cancel");
+        wait_for_server_rdpei(&state, |s| s.touch.lock().unwrap().len() == 4).await;
+        {
+            let pdus = state.touch.lock().unwrap();
+            let contacts = &pdus[3].frames[0].contacts;
+            assert_eq!(contacts.len(), 1);
+            assert_eq!(contacts[0].contact_id, 2);
+            assert_eq!((contacts[0].x, contacts[0].y), (300, 400));
+            assert_eq!(
+                contacts[0].contact_flags,
+                TouchContactFlags::UP | TouchContactFlags::CANCELED
+            );
+        }
+
+        // Hover 下接触不处于 INCONTACT，抬起时以 UPDATE 结束。
+        session
+            .send_touch_event(&[RdpTouchEvent {
+                id: 3,
+                phase: RdpContactPhase::Hover,
+                x: 500,
+                y: 600,
+            }])
+            .await
+            .expect("send hover");
+        wait_for_server_rdpei(&state, |s| s.touch.lock().unwrap().len() == 5).await;
+        {
+            let pdus = state.touch.lock().unwrap();
+            let contacts = &pdus[4].frames[0].contacts;
+            assert_eq!(contacts.len(), 1);
+            assert_eq!(
+                contacts[0].contact_flags,
+                TouchContactFlags::UPDATE | TouchContactFlags::INRANGE
+            );
+        }
+        session
+            .send_touch_event(&[RdpTouchEvent {
+                id: 3,
+                phase: RdpContactPhase::Up,
+                x: 501,
+                y: 601,
+            }])
+            .await
+            .expect("send hover up");
+        wait_for_server_rdpei(&state, |s| s.touch.lock().unwrap().len() == 6).await;
+        {
+            let pdus = state.touch.lock().unwrap();
+            let contacts = &pdus[5].frames[0].contacts;
+            assert_eq!(contacts.len(), 1);
+            assert_eq!(contacts[0].contact_flags, TouchContactFlags::UPDATE);
+        }
+
+        // release_all_input 取消仍在进行的接触。
+        session
+            .send_touch_event(&[RdpTouchEvent {
+                id: 5,
+                phase: RdpContactPhase::Down,
+                x: 700,
+                y: 800,
+            }])
+            .await
+            .expect("send touch down before release");
+        wait_for_server_rdpei(&state, |s| s.touch.lock().unwrap().len() == 7).await;
+        session
+            .release_all_input()
+            .await
+            .expect("release all input should cancel active contacts");
+        wait_for_server_rdpei(&state, |s| s.touch.lock().unwrap().len() == 8).await;
+        {
+            let pdus = state.touch.lock().unwrap();
+            let contacts = &pdus[7].frames[0].contacts;
+            assert_eq!(contacts.len(), 1);
+            assert_eq!(contacts[0].contact_id, 5);
+            assert_eq!((contacts[0].x, contacts[0].y), (700, 800));
+            assert_eq!(
+                contacts[0].contact_flags,
+                TouchContactFlags::UP | TouchContactFlags::CANCELED
+            );
+        }
+        server.stop();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn rdpei_pen_events_reach_server() {
+    run_local(async {
+        let (server, state) = spawn_rdpei_rdp_server().await;
+        let mut cfg = default_config(server.addr);
+        cfg.enable_nla = false;
+        let mut session = RdpSession::new(cfg);
+        session
+            .connect_with_timeout(PASSWORD, Duration::from_secs(15))
+            .await
+            .expect("connect with RDPEI pen support");
+        wait_for_rdpei_ready(&mut session).await;
+
+        session
+            .send_pen_event(&RdpPenEvent {
+                phase: RdpContactPhase::Down,
+                x: 10,
+                y: 20,
+                pressure: Some(512),
+                tilt_x: Some(-100),
+                tilt_y: Some(50),
+                rotation: Some(90),
+            })
+            .await
+            .expect("send pen down");
+        wait_for_server_rdpei(&state, |s| s.pen.lock().unwrap().len() == 1).await;
+        {
+            let pdus = state.pen.lock().unwrap();
+            let contact = &pdus[0].frames[0].contacts[0];
+            assert_eq!(contact.device_id, 0);
+            assert_eq!((contact.x, contact.y), (10, 20));
+            assert_eq!(
+                contact.contact_flags,
+                PenContactFlags::DOWN | PenContactFlags::INRANGE | PenContactFlags::INCONTACT
+            );
+            assert_eq!(contact.fields.pen_flags, None);
+            assert_eq!(contact.fields.pressure, Some(512));
+            assert_eq!(contact.fields.tilt_x, Some(-100));
+            assert_eq!(contact.fields.tilt_y, Some(50));
+            assert_eq!(contact.fields.rotation, Some(90));
+        }
+
+        // Move 未提供压力时沿用上一帧压力。
+        session
+            .send_pen_event(&RdpPenEvent {
+                phase: RdpContactPhase::Move,
+                x: 30,
+                y: 40,
+                pressure: None,
+                tilt_x: None,
+                tilt_y: None,
+                rotation: None,
+            })
+            .await
+            .expect("send pen move");
+        wait_for_server_rdpei(&state, |s| s.pen.lock().unwrap().len() == 2).await;
+        {
+            let pdus = state.pen.lock().unwrap();
+            let contact = &pdus[1].frames[0].contacts[0];
+            assert_eq!((contact.x, contact.y), (30, 40));
+            assert_eq!(
+                contact.contact_flags,
+                PenContactFlags::UPDATE | PenContactFlags::INRANGE | PenContactFlags::INCONTACT
+            );
+            assert_eq!(contact.fields.pressure, Some(512));
+        }
+
+        // Up 保留最后位置并以 UP|INRANGE 结束接触，进入 Hovering 状态。
+        session
+            .send_pen_event(&RdpPenEvent {
+                phase: RdpContactPhase::Up,
+                x: 999,
+                y: 999,
+                pressure: Some(0),
+                tilt_x: None,
+                tilt_y: None,
+                rotation: None,
+            })
+            .await
+            .expect("send pen up");
+        wait_for_server_rdpei(&state, |s| s.pen.lock().unwrap().len() == 3).await;
+        {
+            let pdus = state.pen.lock().unwrap();
+            let contact = &pdus[2].frames[0].contacts[0];
+            assert_eq!((contact.x, contact.y), (30, 40));
+            assert_eq!(
+                contact.contact_flags,
+                PenContactFlags::UP | PenContactFlags::INRANGE
+            );
+        }
+
+        // release_all_input 取消仍处于 Hovering 的笔接触。
+        session
+            .release_all_input()
+            .await
+            .expect("release pen contact");
+        wait_for_server_rdpei(&state, |s| s.pen.lock().unwrap().len() == 4).await;
+        {
+            let pdus = state.pen.lock().unwrap();
+            let contact = &pdus[3].frames[0].contacts[0];
+            assert_eq!((contact.x, contact.y), (30, 40));
+            assert_eq!(
+                contact.contact_flags,
+                PenContactFlags::UPDATE | PenContactFlags::CANCELED
+            );
+        }
+        server.stop();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn rdpei_reports_unavailable_when_disabled() {
+    run_local(async {
+        let server = spawn_rdp_server(false).await;
+        let mut cfg = default_config(server.addr);
+        cfg.enable_nla = false;
+        cfg.enable_rdpei = false;
+        let mut session = RdpSession::new(cfg);
+        session
+            .connect_with_timeout(PASSWORD, Duration::from_secs(15))
+            .await
+            .expect("connect without RDPEI");
+        let state = session.rdpei_state();
+        assert!(!state.available);
+        assert!(!state.ready);
+        let err = session
+            .send_touch_event(&[RdpTouchEvent {
+                id: 1,
+                phase: RdpContactPhase::Down,
+                x: 10,
+                y: 10,
+            }])
+            .await
+            .expect_err("touch input should fail without RDPEI channel");
+        assert!(
+            matches!(err, CoreError::Protocol(_)),
+            "unexpected error: {err:?}"
+        );
+        assert!(!session.rdpei_state().available);
+        server.stop();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn connect_progress_reports_login_session_resizable_and_closed_end_reason() {
+    run_local(async {
+        let (server, updates_tx, _input_rx) = spawn_active_rdp_server(false).await;
+        let mut cfg = default_config(server.addr);
+        cfg.enable_nla = false;
+        let progress = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&progress);
+        let mut session = RdpSession::new(cfg)
+            .with_progress_callback(move |stage| sink.lock().unwrap().push(stage));
+        session
+            .connect_with_timeout(PASSWORD, Duration::from_secs(15))
+            .await
+            .expect("connect with progress callback");
+        {
+            let recorded = progress.lock().unwrap().clone();
+            assert_eq!(
+                recorded.first(),
+                Some(&RdpConnectProgress::Login { nla: false }),
+                "recorded progress: {recorded:?}"
+            );
+            assert!(recorded.contains(&RdpConnectProgress::Session));
+            assert_eq!(
+                session.current_progress(),
+                Some(RdpConnectProgress::Session)
+            );
+        }
+        assert_eq!(session.last_end_reason(), None);
+
+        let pixels: Vec<u8> = vec![1, 2, 3, 255];
+        updates_tx
+            .send(DisplayUpdate::Bitmap(BitmapUpdate {
+                x: 0,
+                y: 0,
+                width: NonZeroU16::new(1).unwrap(),
+                height: NonZeroU16::new(1).unwrap(),
+                format: PixelFormat::RgbA32,
+                data: pixels.into(),
+                stride: NonZeroUsize::new(4).unwrap(),
+            }))
+            .expect("server update channel should be open");
+        let _ = wait_for_graphics_update(&mut session).await;
+        wait_for_display_control_ready(&mut session).await;
+        {
+            let recorded = progress.lock().unwrap().clone();
+            assert!(
+                recorded.contains(&RdpConnectProgress::Resizable),
+                "Display Control 就绪后应上报 Resizable: {recorded:?}"
+            );
+            let login = recorded
+                .iter()
+                .position(|p| matches!(p, RdpConnectProgress::Login { .. }))
+                .unwrap();
+            let session_pos = recorded
+                .iter()
+                .position(|p| *p == RdpConnectProgress::Session)
+                .unwrap();
+            assert!(login < session_pos, "recorded progress: {recorded:?}");
+            assert_eq!(
+                session.current_progress(),
+                Some(RdpConnectProgress::Resizable)
+            );
+        }
+
+        server.stop();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut terminated = None;
+        while terminated.is_none() {
+            match tokio::time::timeout_at(deadline, session.next_events()).await {
+                Ok(Ok(events)) => {
+                    for event in events {
+                        if let RdpSessionEvent::Terminate(reason) = event {
+                            terminated = Some(reason);
+                        }
+                    }
+                }
+                Ok(Err(err)) => panic!("unexpected next_events error after server stop: {err}"),
+                Err(_) => panic!("timed out waiting for RDP session termination"),
+            }
+        }
+        assert!(
+            terminated.unwrap().contains("closed"),
+            "unexpected terminate message"
+        );
+        assert_eq!(session.last_end_reason(), Some(&RdpEndReason::Closed));
+        assert!(!session.is_connected());
+    })
+    .await;
+}
+
+async fn respond_to_x224_with_failure(code: u32) -> SocketAddr {
+    use pr_rdp::ironrdp::core::encode_vec;
+    use pr_rdp::ironrdp::pdu::nego::{ConnectionConfirm, FailureCode};
+    use pr_rdp::ironrdp::pdu::x224::X224;
+    use tokio::io::AsyncReadExt as _;
+    use tokio::io::AsyncWriteExt as _;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::task::spawn_local(async move {
+        if let Ok((mut stream, _)) = listener.accept().await {
+            let mut request = [0u8; 64];
+            let _ = stream.read(&mut request).await;
+            let response = encode_vec(&X224(ConnectionConfirm::Failure {
+                code: FailureCode::from(code),
+            }))
+            .unwrap();
+            let _ = stream.write_all(&response).await;
+            let _ = stream.shutdown().await;
+        }
+    });
+    addr
+}
+
+#[tokio::test]
+async fn negotiation_failures_map_to_structured_end_reasons() {
+    run_local(async {
+        let addr = respond_to_x224_with_failure(5).await;
+        let mut cfg = default_config(addr);
+        cfg.enable_nla = false;
+        let mut session = RdpSession::new(cfg);
+        let err = session
+            .connect_with_timeout(PASSWORD, Duration::from_secs(5))
+            .await
+            .expect_err("HYBRID_REQUIRED_BY_SERVER must fail negotiation");
+        assert!(
+            matches!(err, CoreError::Auth(_)),
+            "unexpected error: {err:?}"
+        );
+        assert_eq!(session.last_end_reason(), Some(&RdpEndReason::NlaRequired));
+
+        let addr = respond_to_x224_with_failure(2).await;
+        let mut cfg = default_config(addr);
+        cfg.enable_nla = false;
+        let mut session = RdpSession::new(cfg);
+        let err = session
+            .connect_with_timeout(PASSWORD, Duration::from_secs(5))
+            .await
+            .expect_err("SSL_NOT_ALLOWED_BY_SERVER must fail negotiation");
+        assert!(
+            matches!(err, CoreError::Auth(_)),
+            "unexpected error: {err:?}"
+        );
+        assert_eq!(
+            session.last_end_reason(),
+            Some(&RdpEndReason::TlsIncompatible)
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn connect_timeout_sets_timeout_end_reason() {
+    run_local(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hold = tokio::task::spawn_local(async move {
+            let (_stream, _) = listener.accept().await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let mut cfg = default_config(addr);
+        cfg.enable_nla = false;
+        let mut session = RdpSession::new(cfg);
+        let err = session
+            .connect_with_timeout(PASSWORD, Duration::from_millis(150))
+            .await
+            .expect_err("silent server must time out");
+        assert!(
+            matches!(err, CoreError::Protocol(_)),
+            "unexpected error: {err:?}"
+        );
+        assert_eq!(session.last_end_reason(), Some(&RdpEndReason::Timeout));
+        hold.abort();
+    })
+    .await;
 }

@@ -1555,6 +1555,7 @@ dependencies = [
  "ironrdp-graphics",
  "ironrdp-input",
  "ironrdp-pdu",
+ "ironrdp-rdpei",
  "ironrdp-rdpsnd",
  "ironrdp-session",
 ]
@@ -2817,6 +2818,7 @@ dependencies = [
  "ironrdp-tokio",
  "pr-core",
  "serde",
+ "sha1 0.10.7",
  "sha2 0.10.9",
  "tokio",
 ]

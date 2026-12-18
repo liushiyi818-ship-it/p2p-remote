@@ -557,6 +557,10 @@ async fn main() -> anyhow::Result<()> {
                 info.kerberos_authenticated
             );
             println!("RDP TLS cert SHA-256: {}", info.tls_server_cert_sha256);
+            println!(
+                "RDP TLS cert SHA-1: {}, subject CN: {}",
+                info.tls_server_certificate.sha1, info.tls_server_certificate.name
+            );
             let play_only = play_audio && frames == 0;
             if frames == 0 && !play_audio {
                 return Ok(());
@@ -626,6 +630,9 @@ async fn main() -> anyhow::Result<()> {
                             println!("RDP desktop resized to {width}x{height}")
                         }
                         RdpSessionEvent::LogonComplete => println!("RDP logon complete"),
+                        RdpSessionEvent::LogonError { reason } => {
+                            println!("RDP logon error: {reason:?}")
+                        }
                         RdpSessionEvent::SessionId(id) => println!("RDP session id: {id}"),
                         RdpSessionEvent::ClipboardText { text } => {
                             println!(

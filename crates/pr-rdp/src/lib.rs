@@ -40,7 +40,17 @@ use ironrdp::pdu::rdp::capability_sets::{
     client_codecs_capabilities, BitmapCodecs, InputFlags, MajorPlatformType, RailSupportLevel,
 };
 use ironrdp::pdu::rdp::client_info::TimezoneInfo;
+use ironrdp::pdu::rdp::session_info::{
+    LogonErrorNotificationData, LogonErrorNotificationDataErrorCode, LogonErrorNotificationType,
+    LogonErrorsInfo,
+};
 use ironrdp::pdu::x224::X224;
+use ironrdp::rdpei::contact::{transition, ContactSample, ContactState};
+use ironrdp::rdpei::pdu::{
+    CsReadyFlags, PenContact, PenEventPdu, PenFrame, RdpInputProtocolVersion, TouchContact,
+    TouchContactFlags, TouchEventPdu, TouchFrame,
+};
+use ironrdp::rdpei::{RdpeiClient, RdpeiInputState};
 use ironrdp::rdpsnd::client::{Rdpsnd, RdpsndClientHandler, RdpsndDvcState};
 use ironrdp::rdpsnd::codec::AudioDecoder;
 use ironrdp::rdpsnd::pdu::{AudioFormat, AudioFormatFlags, PitchPdu, VolumePdu, WaveFormat};
@@ -52,8 +62,10 @@ use ironrdp_tls::{CertificateValidationCallback, TlsStream};
 use ironrdp_tokio::{FramedWrite, TokioFramed};
 use pr_core::{CoreError, InputEvent, Result, VideoCodec};
 use serde::{Deserialize, Serialize};
+use sha1::Sha1;
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -76,10 +88,17 @@ pub struct RdpConfig {
     pub enable_egfx_h264: bool,
     pub enable_clipboard: bool,
     pub enable_audio: bool,
+    /// 开启 MS-RDPEI 动态通道（`Microsoft::Windows::RDS::Input`）以发送触摸/笔输入。
+    #[serde(default = "default_true")]
+    pub enable_rdpei: bool,
     /// TLS 服务器叶子证书 SHA-256 固定指纹（64 位十六进制，可带冒号/连字符）。
     /// 为空时使用系统根证书 + 域名严格校验；非空时仅接受列表内指纹（TOFU/自签名主机）。
     #[serde(default)]
     pub tls_cert_sha256_pins: Vec<String>,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl RdpConfig {
@@ -95,6 +114,7 @@ impl RdpConfig {
             enable_egfx_h264: true,
             enable_clipboard: true,
             enable_audio: true,
+            enable_rdpei: true,
             tls_cert_sha256_pins: Vec::new(),
         }
     }
@@ -142,6 +162,17 @@ impl RdpConfig {
     }
 }
 
+/// TLS 服务器叶子证书身份（SHA-256 / SHA-1 指纹与主题 CN）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RdpCertificateIdentity {
+    /// 叶子证书 DER 的 SHA-256（小写十六进制）。
+    pub sha256: String,
+    /// 叶子证书 DER 的 SHA-1（小写十六进制）。
+    pub sha1: String,
+    /// 证书主题 Common Name（CN）；证书未包含 UTF-8/ASCII/BMP 可解码的 CN 时为空串。
+    pub name: String,
+}
+
 /// 连接建立后的协商结果摘要（供 UI / FFI 展示）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RdpConnectionInfo {
@@ -152,6 +183,7 @@ pub struct RdpConnectionInfo {
     pub desktop_height: u16,
     pub kerberos_authenticated: bool,
     pub tls_server_cert_sha256: String,
+    pub tls_server_certificate: RdpCertificateIdentity,
 }
 
 /// 图形更新区域（包含右/下边界，与 RDP `InclusiveRectangle` 一致）。
@@ -237,7 +269,118 @@ pub enum RdpSessionEvent {
     },
     /// 服务端关闭音频输出流。
     AudioClose,
+    /// 服务端登录错误/警告通知（如密码错误、账户锁定、无权限）。
+    LogonError {
+        reason: RdpEndReason,
+    },
     Terminate(String),
+}
+
+/// RDP 连接进度阶段（对应 Ferry `RDPConnectionProgress`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RdpConnectProgress {
+    /// 进入登录阶段；`nla` 表示是否启用 NLA/CredSSP。
+    Login { nla: bool },
+    /// 认证与能力交换完成，活跃会话已建立。
+    Session,
+    /// Display Control 通道就绪，可动态调整远端分辨率。
+    Resizable,
+    /// 服务端报告登录完成。
+    Logon,
+}
+
+/// 连接进度回调（连接阶段及会话事件线程内同步调用）。
+pub type RdpProgressCallback = Arc<dyn Fn(RdpConnectProgress) + Send + Sync>;
+
+/// RDP 会话/连接结束原因（对应 Ferry `RDPEndReason`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RdpEndReason {
+    /// 协议错误；参数为底层错误码，无法取得时为 0。
+    ProtocolError(i32),
+    /// 服务端/本端正常关闭连接。
+    Closed,
+    /// 网络传输错误（TCP/TLS 流读写失败）。
+    Transport,
+    /// X.224 安全协商失败。
+    Negotiation,
+    /// TLS 握手或证书校验失败。
+    Tls,
+    /// 登录/认证失败（NLA/CredSSP 拒绝、密码错误等）。
+    Login,
+    /// 连接超时。
+    Timeout,
+    /// 凭据被拒绝（如 `STATUS_LOGON_FAILURE`）。
+    Rejected,
+    /// 账户或密码已过期。
+    Expired,
+    /// 账户无权登录（如 `STATUS_LOGON_TYPE_NOT_GRANTED`）。
+    NoRights,
+    /// 会话被其他连接接管。
+    TakenOver,
+    /// 服务端要求 TLS，而客户端/协商不支持。
+    TlsIncompatible,
+    /// 服务端要求 NLA，而客户端未启用。
+    NlaRequired,
+    /// 账户受限（如禁用、时间限制）。
+    AccountRestricted,
+    /// 账户被锁定。
+    LockedOut,
+    /// 其他原因描述。
+    Other(String),
+}
+
+/// 触摸/笔接触阶段（对应 Ferry `RDPContactPhase`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RdpContactPhase {
+    Down,
+    Move,
+    Up,
+    Cancel,
+    Hover,
+}
+
+/// MS-RDPEI 触摸接触事件（桌面像素坐标）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RdpTouchEvent {
+    /// 接触 ID（0..=255），同一触点在生命周期内保持不变。
+    pub id: u8,
+    pub phase: RdpContactPhase,
+    pub x: i32,
+    pub y: i32,
+}
+
+/// MS-RDPEI 笔接触事件（桌面像素坐标）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RdpPenEvent {
+    pub phase: RdpContactPhase,
+    pub x: i32,
+    pub y: i32,
+    /// 归一化压力 0..=1024（超出会截断）。
+    pub pressure: Option<u16>,
+    /// X 倾斜角（-180..=180）。
+    pub tilt_x: Option<i16>,
+    /// Y 倾斜角（-180..=180）。
+    pub tilt_y: Option<i16>,
+    /// 旋转角度（0..=359，度）。
+    pub rotation: Option<u16>,
+}
+
+/// MS-RDPEI 通道当前能力状态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct RdpRdpeiState {
+    /// 是否挂载了 RDPEI 客户端（`RdpConfig::enable_rdpei`）。
+    pub available: bool,
+    /// SC_READY / CS_READY 协商是否完成。
+    pub ready: bool,
+    /// 是否可发送触摸帧。
+    pub touch: bool,
+    /// 是否可发送笔帧。
+    pub pen: bool,
+    /// 是否支持多笔注入。
+    pub multipen: bool,
+    /// 服务端是否暂停了输入注入。
+    pub suspended: bool,
 }
 
 /// 已解码 PCM 音频的格式信息。
@@ -546,6 +689,20 @@ where
     Ok(confirm.0)
 }
 
+#[derive(Debug, Clone, Copy)]
+struct TrackedContact {
+    state: ContactState,
+    x: i32,
+    y: i32,
+    pressure: Option<u16>,
+}
+
+#[derive(Debug, Default)]
+struct RdpeiTracker {
+    touch: BTreeMap<u8, TrackedContact>,
+    pen: Option<TrackedContact>,
+}
+
 /// RDP 客户端会话（持有已认证的 TLS 帧流与活跃阶段状态机）。
 pub struct RdpSession {
     config: RdpConfig,
@@ -556,12 +713,18 @@ pub struct RdpSession {
     active_stage: Option<ActiveStage>,
     image: Option<DecodedImage>,
     input: InputDatabase,
+    rdpei: RdpeiTracker,
     clipboard: Option<Arc<Mutex<ClipboardShared>>>,
     audio: Option<Arc<Mutex<AudioShared>>>,
     egfx: Option<Arc<Mutex<EgfxShared>>>,
     egfx_h264_decoder_factory: Option<EgfxH264DecoderFactory>,
     fastpath_input_supported: bool,
     activation_factory: Option<ConnectionActivationFactory>,
+    progress_callback: Option<RdpProgressCallback>,
+    current_progress: Option<RdpConnectProgress>,
+    resizable_announced: bool,
+    logon_announced: bool,
+    last_end_reason: Option<RdpEndReason>,
 }
 
 impl fmt::Debug for RdpSession {
@@ -586,12 +749,18 @@ impl RdpSession {
             active_stage: None,
             image: None,
             input: InputDatabase::new(),
+            rdpei: RdpeiTracker::default(),
             clipboard: None,
             audio: None,
             egfx: None,
             egfx_h264_decoder_factory: None,
             fastpath_input_supported: false,
             activation_factory: None,
+            progress_callback: None,
+            current_progress: None,
+            resizable_announced: false,
+            logon_announced: false,
+            last_end_reason: None,
         }
     }
 
@@ -602,6 +771,33 @@ impl RdpSession {
     pub fn with_egfx_h264_decoder_factory(mut self, factory: EgfxH264DecoderFactory) -> Self {
         self.egfx_h264_decoder_factory = Some(factory);
         self
+    }
+
+    /// 注册连接/会话进度回调（`Login` → `Session` → `Resizable` → `Logon`）。
+    #[must_use]
+    pub fn with_progress_callback(
+        mut self,
+        callback: impl Fn(RdpConnectProgress) + Send + Sync + 'static,
+    ) -> Self {
+        self.progress_callback = Some(Arc::new(callback));
+        self
+    }
+
+    /// 最近一次上报的连接进度。
+    pub fn current_progress(&self) -> Option<RdpConnectProgress> {
+        self.current_progress
+    }
+
+    /// 最近一次连接/会话结束的结构化原因。
+    pub fn last_end_reason(&self) -> Option<&RdpEndReason> {
+        self.last_end_reason.as_ref()
+    }
+
+    fn emit_progress(&mut self, progress: RdpConnectProgress) {
+        self.current_progress = Some(progress);
+        if let Some(callback) = &self.progress_callback {
+            callback(progress);
+        }
     }
 
     pub fn config(&self) -> &RdpConfig {
@@ -690,12 +886,14 @@ impl RdpSession {
             Ok(value) => value,
             Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => {
                 self.clear_active();
+                self.last_end_reason = Some(RdpEndReason::Closed);
                 return Ok(vec![RdpSessionEvent::Terminate(
                     "server closed connection".to_owned(),
                 )]);
             }
             Err(err) => {
                 self.clear_active();
+                self.last_end_reason = Some(RdpEndReason::Transport);
                 return Err(CoreError::Io(err));
             }
         };
@@ -709,6 +907,7 @@ impl RdpSession {
             Ok(outputs) => outputs,
             Err(err) => {
                 self.clear_active();
+                self.last_end_reason = Some(RdpEndReason::ProtocolError(0));
                 return Err(CoreError::Protocol(format!(
                     "RDP active stage failed: {err}"
                 )));
@@ -722,6 +921,10 @@ impl RdpSession {
         if terminated {
             self.clear_active();
             return Ok(events);
+        }
+        if !self.resizable_announced && self.display_control_ready() == Some(true) {
+            self.resizable_announced = true;
+            self.emit_progress(RdpConnectProgress::Resizable);
         }
         if let Err(err) = self.flush_clipboard_outgoing().await {
             self.clear_active();
@@ -806,8 +1009,17 @@ impl RdpSession {
                     logon_complete: true,
                 } => {
                     events.push(RdpSessionEvent::LogonComplete);
+                    if !self.logon_announced {
+                        self.logon_announced = true;
+                        self.emit_progress(RdpConnectProgress::Logon);
+                    }
                 }
                 ActiveStageOutput::SaveSessionInfo { .. } => {}
+                ActiveStageOutput::LogonErrors(info) => {
+                    if let Some(reason) = logon_error_reason(&info) {
+                        events.push(RdpSessionEvent::LogonError { reason });
+                    }
+                }
                 ActiveStageOutput::SessionId(id) => {
                     events.push(RdpSessionEvent::SessionId(id));
                 }
@@ -823,6 +1035,15 @@ impl RdpSession {
                 }
                 ActiveStageOutput::Terminate(reason) => {
                     terminated = true;
+                    self.last_end_reason = Some(match &reason {
+                        ironrdp::session::GracefulDisconnectReason::UserInitiated
+                        | ironrdp::session::GracefulDisconnectReason::ServerInitiated => {
+                            RdpEndReason::Closed
+                        }
+                        ironrdp::session::GracefulDisconnectReason::Other(description) => {
+                            RdpEndReason::Other(description.clone())
+                        }
+                    });
                     events.push(RdpSessionEvent::Terminate(reason.description()));
                 }
                 _ => {}
@@ -1059,13 +1280,282 @@ impl RdpSession {
         self.write_input_events(&events).await
     }
 
-    /// 释放当前按下的所有按键与鼠标按钮。
+    /// 释放当前按下的所有按键与鼠标按钮，并取消未结束的触摸/笔接触。
     pub async fn release_all_input(&mut self) -> Result<()> {
         if !self.is_connected() || self.active_stage.is_none() || self.image.is_none() {
             return Err(CoreError::Protocol("RDP session is not active".into()));
         }
+        self.release_rdpei_contacts().await?;
         let events = self.input.release_all();
         self.write_input_events(&events).await
+    }
+
+    /// 查询 MS-RDPEI（触摸/笔）动态通道状态。
+    pub fn rdpei_state(&self) -> RdpRdpeiState {
+        let Some(stage) = self.active_stage.as_ref() else {
+            return RdpRdpeiState::default();
+        };
+        let Some(dvc) = stage.get_dvc::<RdpeiClient>() else {
+            return RdpRdpeiState::default();
+        };
+        let processor = dvc.processor();
+        let state: RdpeiInputState = processor.input_state();
+        RdpRdpeiState {
+            available: true,
+            ready: processor.ready(),
+            touch: state.touch,
+            pen: state.pen,
+            multipen: state.multipen,
+            suspended: state.suspended,
+        }
+    }
+
+    /// 通过 MS-RDPEI 发送触摸接触事件（需 `RdpConfig::enable_rdpei` 且通道已协商完成）。
+    ///
+    /// 同一批事件合并为一帧；`Up`/`Cancel` 使用该接触最后记录的位置。
+    /// 通道不可用、未就绪或被服务端暂停时返回错误，调用方可先查询
+    /// [`RdpSession::rdpei_state`] 决定是否回退鼠标模拟。
+    pub async fn send_touch_event(&mut self, events: &[RdpTouchEvent]) -> Result<()> {
+        if events.is_empty() {
+            return Ok(());
+        }
+        if !self.is_connected() || self.active_stage.is_none() || self.image.is_none() {
+            return Err(CoreError::Protocol("RDP session is not active".into()));
+        }
+        let mut contacts: Vec<TouchContact> = Vec::new();
+        let mut changed_ids: Vec<u8> = Vec::new();
+        for event in events {
+            let previous = self.rdpei.touch.get(&event.id).copied();
+            let sample = match event.phase {
+                RdpContactPhase::Down | RdpContactPhase::Move => ContactSample {
+                    in_range: true,
+                    in_contact: true,
+                    canceled: false,
+                },
+                RdpContactPhase::Hover => ContactSample {
+                    in_range: true,
+                    in_contact: false,
+                    canceled: false,
+                },
+                RdpContactPhase::Up => ContactSample {
+                    in_range: false,
+                    in_contact: false,
+                    canceled: false,
+                },
+                RdpContactPhase::Cancel => ContactSample {
+                    in_range: false,
+                    in_contact: false,
+                    canceled: true,
+                },
+            };
+            let Some(tr) = transition(previous.map(|c| c.state), sample) else {
+                continue;
+            };
+            let (x, y) = match previous {
+                Some(prev) if tr.keeps_position() => (prev.x, prev.y),
+                _ => (event.x, event.y),
+            };
+            let pressure = previous.and_then(|c| c.pressure);
+            let mut contact = TouchContact::new(event.id, x, y, tr.flags);
+            if let Some(pressure) = pressure {
+                contact = contact.with_pressure(u32::from(pressure));
+            }
+            contacts.push(contact);
+            changed_ids.push(event.id);
+            match tr.next {
+                Some(state) => {
+                    self.rdpei.touch.insert(
+                        event.id,
+                        TrackedContact {
+                            state,
+                            x,
+                            y,
+                            pressure,
+                        },
+                    );
+                }
+                None => {
+                    self.rdpei.touch.remove(&event.id);
+                }
+            }
+        }
+        if contacts.is_empty() {
+            return Ok(());
+        }
+        // Restate untouched tracked contacts so the server keeps multi-touch state in sync.
+        for (id, tracked) in &self.rdpei.touch {
+            if changed_ids.contains(id) {
+                continue;
+            }
+            let flags = match tracked.state {
+                ContactState::Engaged => {
+                    TouchContactFlags::UPDATE
+                        | TouchContactFlags::INRANGE
+                        | TouchContactFlags::INCONTACT
+                }
+                ContactState::Hovering => TouchContactFlags::UPDATE | TouchContactFlags::INRANGE,
+            };
+            let mut contact = TouchContact::new(*id, tracked.x, tracked.y, flags);
+            if let Some(pressure) = tracked.pressure {
+                contact = contact.with_pressure(u32::from(pressure));
+            }
+            contacts.push(contact);
+        }
+
+        let pdu = TouchEventPdu::new(0, vec![TouchFrame::new(0, contacts)]);
+        let frame = {
+            let stage = self
+                .active_stage
+                .as_mut()
+                .ok_or_else(|| CoreError::Protocol("RDP session is not active".into()))?;
+            match stage.encode_rdpei_touch(pdu) {
+                Some(Ok(frame)) => frame,
+                Some(Err(err)) => {
+                    return Err(CoreError::Protocol(format!(
+                        "RDP RDPEI touch encoding failed: {err}"
+                    )))
+                }
+                None => {
+                    return Err(CoreError::Protocol(
+                        "RDP RDPEI channel is not available or not ready".into(),
+                    ))
+                }
+            }
+        };
+        self.write_frame(&frame).await
+    }
+
+    /// 通过 MS-RDPEI 发送单支笔的接触事件（需协议版本 ≥ V200 且通道已协商完成）。
+    ///
+    /// 未协商多笔注入时 `deviceId` 固定为 0；通道不可用/未就绪/暂停/不支持笔时返回错误。
+    pub async fn send_pen_event(&mut self, event: &RdpPenEvent) -> Result<()> {
+        if !self.is_connected() || self.active_stage.is_none() || self.image.is_none() {
+            return Err(CoreError::Protocol("RDP session is not active".into()));
+        }
+        let previous = self.rdpei.pen;
+        let sample = match event.phase {
+            RdpContactPhase::Down | RdpContactPhase::Move => ContactSample {
+                in_range: true,
+                in_contact: true,
+                canceled: false,
+            },
+            RdpContactPhase::Hover | RdpContactPhase::Up => ContactSample {
+                in_range: true,
+                in_contact: false,
+                canceled: false,
+            },
+            RdpContactPhase::Cancel => ContactSample {
+                in_range: false,
+                in_contact: false,
+                canceled: true,
+            },
+        };
+        let Some(tr) = transition(previous.map(|c| c.state), sample) else {
+            return Ok(());
+        };
+        let (x, y) = match previous {
+            Some(prev) if tr.keeps_position() => (prev.x, prev.y),
+            _ => (event.x, event.y),
+        };
+        let pressure = event
+            .pressure
+            .map(|p| p.min(1024))
+            .or_else(|| previous.and_then(|c| c.pressure));
+        let mut contact = PenContact::new(0, x, y, tr.pen_flags());
+        if let Some(pressure) = pressure {
+            contact = contact.with_pressure(u32::from(pressure));
+        }
+        match (event.tilt_x, event.tilt_y) {
+            (Some(tx), Some(ty)) => contact = contact.with_tilt(tx, ty),
+            (Some(tx), None) => contact = contact.with_tilt(tx, 0),
+            (None, Some(ty)) => contact = contact.with_tilt(0, ty),
+            (None, None) => {}
+        }
+        if let Some(rotation) = event.rotation {
+            contact = contact.with_rotation(rotation);
+        }
+        match tr.next {
+            Some(state) => {
+                self.rdpei.pen = Some(TrackedContact {
+                    state,
+                    x,
+                    y,
+                    pressure,
+                });
+            }
+            None => self.rdpei.pen = None,
+        }
+        let pdu = PenEventPdu::new(0, vec![PenFrame::new(0, vec![contact])]);
+        let frame =
+            {
+                let stage = self
+                    .active_stage
+                    .as_mut()
+                    .ok_or_else(|| CoreError::Protocol("RDP session is not active".into()))?;
+                match stage.encode_rdpei_pen(pdu) {
+                    Some(Ok(frame)) => frame,
+                    Some(Err(err)) => {
+                        return Err(CoreError::Protocol(format!(
+                            "RDP RDPEI pen encoding failed: {err}"
+                        )))
+                    }
+                    None => return Err(CoreError::Protocol(
+                        "RDP RDPEI pen input is unavailable (channel not ready or pen not allowed)"
+                            .into(),
+                    )),
+                }
+            };
+        self.write_frame(&frame).await
+    }
+
+    async fn release_rdpei_contacts(&mut self) -> Result<()> {
+        if self.rdpei.touch.is_empty() && self.rdpei.pen.is_none() {
+            return Ok(());
+        }
+        let state = self.rdpei_state();
+        if state.suspended {
+            return Ok(());
+        }
+        if !state.available || !state.ready {
+            self.rdpei = RdpeiTracker::default();
+            return Ok(());
+        }
+        let touches: Vec<RdpTouchEvent> = self
+            .rdpei
+            .touch
+            .iter()
+            .map(|(id, contact)| RdpTouchEvent {
+                id: *id,
+                phase: RdpContactPhase::Cancel,
+                x: contact.x,
+                y: contact.y,
+            })
+            .collect();
+        if touches.is_empty() {
+            self.rdpei.touch.clear();
+        } else if state.touch {
+            self.send_touch_event(&touches).await?;
+        } else {
+            self.rdpei.touch.clear();
+        }
+        let Some(pen) = self.rdpei.pen else {
+            return Ok(());
+        };
+        if state.pen {
+            self.send_pen_event(&RdpPenEvent {
+                phase: RdpContactPhase::Cancel,
+                x: pen.x,
+                y: pen.y,
+                pressure: pen.pressure,
+                tilt_x: None,
+                tilt_y: None,
+                rotation: None,
+            })
+            .await?;
+        } else {
+            self.rdpei.pen = None;
+        }
+        Ok(())
     }
 
     async fn write_frame(&mut self, frame: &[u8]) -> Result<()> {
@@ -1115,11 +1605,14 @@ impl RdpSession {
         self.framed = None;
         self.active_stage = None;
         self.input = InputDatabase::new();
+        self.rdpei = RdpeiTracker::default();
         self.clipboard = None;
         self.audio = None;
         self.egfx = None;
         self.fastpath_input_supported = false;
         self.activation_factory = None;
+        self.resizable_announced = false;
+        self.logon_announced = false;
     }
 
     /// 在已有异步流上执行初始 X.224 协商并记录服务端选定的安全协议。
@@ -1257,16 +1750,19 @@ impl RdpSession {
         password: &str,
         timeout: Duration,
     ) -> Result<RdpConnectionInfo> {
-        tokio::time::timeout(timeout, self.connect_inner(password))
-            .await
-            .map_err(|_| {
-                CoreError::Protocol(format!(
+        let result = tokio::time::timeout(timeout, self.connect_inner(password)).await;
+        match result {
+            Ok(outcome) => outcome,
+            Err(_) => {
+                self.last_end_reason = Some(RdpEndReason::Timeout);
+                Err(CoreError::Protocol(format!(
                     "RDP connection to {}:{} timed out after {}s",
                     self.config.host,
                     self.config.port,
                     timeout.as_secs()
-                ))
-            })?
+                )))
+            }
+        }
     }
 
     async fn connect_inner(&mut self, password: &str) -> Result<RdpConnectionInfo> {
@@ -1275,8 +1771,19 @@ impl RdpSession {
                 "RDP session is already connected".into(),
             ));
         }
+        self.current_progress = None;
+        self.last_end_reason = None;
+        self.rdpei = RdpeiTracker::default();
+        self.resizable_announced = false;
+        self.logon_announced = false;
         let pins = self.config.parsed_tls_pins()?;
-        let tcp = TcpStream::connect((self.config.host.as_str(), self.config.port)).await?;
+        let tcp = match TcpStream::connect((self.config.host.as_str(), self.config.port)).await {
+            Ok(tcp) => tcp,
+            Err(err) => {
+                self.last_end_reason = Some(RdpEndReason::Transport);
+                return Err(err.into());
+            }
+        };
         let _ = tcp.set_nodelay(true);
         let client_addr = tcp.local_addr()?;
 
@@ -1284,6 +1791,13 @@ impl RdpSession {
             ClientConnector::new(self.build_connector_config(password), client_addr);
         let mut drdynvc = DrdynvcClient::new()
             .with_dynamic_channel(DisplayControlClient::new(|_| Ok(Vec::new())));
+        if self.config.enable_rdpei {
+            drdynvc = drdynvc.with_dynamic_channel(RdpeiClient::new(
+                10,
+                CsReadyFlags::empty(),
+                RdpInputProtocolVersion::V300,
+            ));
+        }
         let mut audio = None;
         if self.config.enable_audio {
             let shared = Arc::new(Mutex::new(AudioShared::default()));
@@ -1324,18 +1838,31 @@ impl RdpSession {
             connector = connector.with_static_channel(Rdpsnd::new(Box::new(handler)));
         }
         let mut framed = TokioFramed::new(tcp);
-        let should_upgrade = ironrdp_tokio::connect_begin(&mut framed, &mut connector)
-            .await
-            .map_err(|e| rdp_error("X.224 negotiation", &e))?;
+        let should_upgrade = match ironrdp_tokio::connect_begin(&mut framed, &mut connector).await {
+            Ok(value) => value,
+            Err(e) => {
+                self.last_end_reason = Some(connect_begin_end_reason(&e));
+                return Err(rdp_error("X.224 negotiation", &e));
+            }
+        };
 
         let (tcp_stream, leftover) = framed.into_inner();
-        let (tls_stream, server_public_key, cert_sha256) =
-            upgrade_rdp_tls(tcp_stream, &self.config.host, &pins).await?;
+        let (tls_stream, server_public_key, cert_identity) =
+            match upgrade_rdp_tls(tcp_stream, &self.config.host, &pins).await {
+                Ok(value) => value,
+                Err(err) => {
+                    self.last_end_reason = Some(RdpEndReason::Tls);
+                    return Err(err);
+                }
+            };
 
         let upgraded = ironrdp_tokio::mark_as_upgraded(should_upgrade, &mut connector);
         let mut framed = TokioFramed::new_with_leftover(tls_stream, leftover);
         let mut network_client = LocalOnlyNetworkClient;
-        let outcome = ironrdp_tokio::connect_finalize(
+        self.emit_progress(RdpConnectProgress::Login {
+            nla: self.config.enable_nla,
+        });
+        let outcome = match ironrdp_tokio::connect_finalize(
             upgraded,
             connector,
             &mut framed,
@@ -1345,11 +1872,21 @@ impl RdpSession {
             None,
         )
         .await
-        .map_err(|e| rdp_error("NLA/capability exchange", &e))?;
+        {
+            Ok(outcome) => outcome,
+            Err(e) => {
+                self.last_end_reason = Some(connector_end_reason(&e));
+                return Err(rdp_error("NLA/capability exchange", &e));
+            }
+        };
 
-        let result = outcome
-            .into_connected()
-            .map_err(|e| rdp_error("connection finalization", &e))?;
+        let result = match outcome.into_connected() {
+            Ok(result) => result,
+            Err(e) => {
+                self.last_end_reason = Some(connector_end_reason(&e));
+                return Err(rdp_error("connection finalization", &e));
+            }
+        };
         let info = RdpConnectionInfo {
             selected_protocol: result.selected_protocol,
             io_channel_id: result.io_channel_id,
@@ -1357,7 +1894,8 @@ impl RdpSession {
             desktop_width: result.desktop_size.width,
             desktop_height: result.desktop_size.height,
             kerberos_authenticated: result.kerberos_authenticated,
-            tls_server_cert_sha256: to_hex(&cert_sha256),
+            tls_server_cert_sha256: cert_identity.sha256.clone(),
+            tls_server_certificate: cert_identity,
         };
         let fastpath_input_supported = result
             .input_flags
@@ -1386,11 +1924,13 @@ impl RdpSession {
         self.active_stage = Some(active_stage);
         self.image = Some(image);
         self.input = InputDatabase::new();
+        self.rdpei = RdpeiTracker::default();
         self.clipboard = clipboard;
         self.audio = audio;
         self.egfx = egfx;
         self.fastpath_input_supported = fastpath_input_supported;
         self.activation_factory = Some(result.activation_factory);
+        self.emit_progress(RdpConnectProgress::Session);
         Ok(info)
     }
 
@@ -1707,6 +2247,81 @@ fn keysym_to_unicode_char(keysym: u32) -> Option<char> {
     char::from_u32(codepoint).filter(|ch| !ch.is_control())
 }
 
+fn negotiation_end_reason(failure: ironrdp::connector::NegotiationFailure) -> RdpEndReason {
+    use ironrdp::pdu::nego::FailureCode;
+    match failure.code() {
+        FailureCode::HYBRID_REQUIRED_BY_SERVER => RdpEndReason::NlaRequired,
+        FailureCode::SSL_REQUIRED_BY_SERVER
+        | FailureCode::SSL_NOT_ALLOWED_BY_SERVER
+        | FailureCode::SSL_CERT_NOT_ON_SERVER
+        | FailureCode::INCONSISTENT_FLAGS
+        | FailureCode::SSL_WITH_USER_AUTH_REQUIRED_BY_SERVER
+        | FailureCode::ENTRA_AUTH_REQUIRED_BY_SERVER => RdpEndReason::TlsIncompatible,
+        _ => RdpEndReason::Negotiation,
+    }
+}
+
+fn connector_end_reason(err: &ironrdp::connector::ConnectorError) -> RdpEndReason {
+    use ironrdp::connector::ConnectorErrorKind;
+    match err.kind() {
+        ConnectorErrorKind::Negotiation(failure) => negotiation_end_reason(*failure),
+        ConnectorErrorKind::AccessDenied
+        | ConnectorErrorKind::Credssp(_)
+        | ConnectorErrorKind::EntraAuth(_) => RdpEndReason::Login,
+        ConnectorErrorKind::Rdstls(_) => RdpEndReason::Tls,
+        ConnectorErrorKind::Encode(_) | ConnectorErrorKind::Decode(_) => {
+            RdpEndReason::ProtocolError(0)
+        }
+        ConnectorErrorKind::Custom => RdpEndReason::Other(err.to_string()),
+        _ => RdpEndReason::Transport,
+    }
+}
+
+fn connect_begin_end_reason(err: &ironrdp::connector::ConnectorError) -> RdpEndReason {
+    use ironrdp::connector::ConnectorErrorKind;
+    match err.kind() {
+        ConnectorErrorKind::Negotiation(failure) => negotiation_end_reason(*failure),
+        _ => RdpEndReason::Transport,
+    }
+}
+
+fn logon_error_reason(info: &LogonErrorsInfo) -> Option<RdpEndReason> {
+    if matches!(
+        info.error_data,
+        LogonErrorNotificationData::ErrorCode(LogonErrorNotificationDataErrorCode::Warning)
+    ) {
+        return None;
+    }
+    match info.error_type {
+        LogonErrorNotificationType::NoPermission => Some(RdpEndReason::NoRights),
+        LogonErrorNotificationType::DisconnectRefused => Some(RdpEndReason::Other(
+            "server refused the connection".to_owned(),
+        )),
+        LogonErrorNotificationType::SessionTerminate => Some(RdpEndReason::TakenOver),
+        LogonErrorNotificationType::AccessDenied => Some(RdpEndReason::Rejected),
+        LogonErrorNotificationType::NtStatus(status) => Some(match status {
+            // STATUS_LOGON_FAILURE / STATUS_NO_SUCH_USER
+            0xC000_006D | 0xC000_0064 => RdpEndReason::Rejected,
+            // STATUS_PASSWORD_EXPIRED / STATUS_PASSWORD_MUST_CHANGE / STATUS_ACCOUNT_EXPIRED
+            0xC000_0071 | 0xC000_0224 | 0xC000_0193 => RdpEndReason::Expired,
+            // STATUS_ACCOUNT_LOCKED_OUT
+            0xC000_0234 => RdpEndReason::LockedOut,
+            // STATUS_ACCOUNT_RESTRICTION / STATUS_ACCOUNT_DISABLED / STATUS_INVALID_LOGON_HOURS
+            // / STATUS_INVALID_WORKSTATION
+            0xC000_006E | 0xC000_0072 | 0xC000_006F | 0xC000_0070 => {
+                RdpEndReason::AccountRestricted
+            }
+            // STATUS_LOGON_TYPE_NOT_GRANTED
+            0xC000_015B => RdpEndReason::NoRights,
+            other => RdpEndReason::ProtocolError(other as i32),
+        }),
+        LogonErrorNotificationType::SessionBusyOptions
+        | LogonErrorNotificationType::BumpOptions
+        | LogonErrorNotificationType::ReconnectOptions
+        | LogonErrorNotificationType::SessionContinue => None,
+    }
+}
+
 fn rdp_error(stage: &str, err: &ironrdp::connector::ConnectorError) -> CoreError {
     let message = format!("RDP {stage} failed: {err}");
     use ironrdp::connector::ConnectorErrorKind;
@@ -1722,7 +2337,7 @@ async fn upgrade_rdp_tls(
     stream: TcpStream,
     host: &str,
     pins: &[[u8; 32]],
-) -> Result<(TlsStream<TcpStream>, Vec<u8>, [u8; 32])> {
+) -> Result<(TlsStream<TcpStream>, Vec<u8>, RdpCertificateIdentity)> {
     let (tls_stream, cert) = if pins.is_empty() {
         // 严格校验失败时记录叶子证书，便于首次连接核对指纹后以 --tls-cert-sha256 重试。
         let captured: Arc<std::sync::Mutex<Option<Vec<u8>>>> =
@@ -1742,8 +2357,10 @@ async fn upgrade_rdp_tls(
                 let captured_leaf = captured.lock().ok().and_then(|guard| guard.clone());
                 let message = if let Some(leaf) = captured_leaf {
                     let fingerprint = to_hex(&Sha256::digest(&leaf));
+                    let sha1 = to_hex(&Sha1::digest(&leaf));
+                    let name = certificate_subject_cn(&leaf).unwrap_or_default();
                     format!(
-                        "RDP TLS upgrade to {host} failed: {err}; server certificate SHA-256 is {fingerprint} (verify and retry with --tls-cert-sha256 {fingerprint})"
+                        "RDP TLS upgrade to {host} failed: {err}; server certificate SHA-256 is {fingerprint}, SHA-1 is {sha1}, subject CN is '{name}' (verify and retry with --tls-cert-sha256 {fingerprint})"
                     )
                 } else {
                     format!("RDP TLS upgrade to {host} failed: {err}")
@@ -1763,25 +2380,137 @@ async fn upgrade_rdp_tls(
     let server_public_key = ironrdp_tls::extract_tls_server_public_key(&cert)
         .map(<[u8]>::to_vec)
         .ok_or_else(|| CoreError::Protocol("RDP TLS server public key missing".into()))?;
-    let leaf = tls_stream
-        .get_ref()
-        .1
-        .peer_certificates()
-        .and_then(|certs| certs.first())
-        .ok_or_else(|| CoreError::Protocol("RDP TLS server certificate missing".into()))?;
-    let actual: [u8; 32] = Sha256::digest(leaf.as_ref()).into();
-    if !pins.is_empty() && !pins.contains(&actual) {
-        let expected = pins
-            .iter()
-            .map(|pin| to_hex(pin))
-            .collect::<Vec<_>>()
-            .join(",");
-        return Err(CoreError::Auth(format!(
-            "RDP TLS certificate SHA-256 mismatch: got {}, expected [{expected}]",
-            to_hex(&actual)
-        )));
+    let identity = {
+        let leaf = tls_stream
+            .get_ref()
+            .1
+            .peer_certificates()
+            .and_then(|certs| certs.first())
+            .ok_or_else(|| CoreError::Protocol("RDP TLS server certificate missing".into()))?;
+        let der = leaf.as_ref();
+        let actual: [u8; 32] = Sha256::digest(der).into();
+        if !pins.is_empty() && !pins.contains(&actual) {
+            let expected = pins
+                .iter()
+                .map(|pin| to_hex(pin))
+                .collect::<Vec<_>>()
+                .join(",");
+            return Err(CoreError::Auth(format!(
+                "RDP TLS certificate SHA-256 mismatch: got {}, expected [{expected}]",
+                to_hex(&actual)
+            )));
+        }
+        RdpCertificateIdentity {
+            sha256: to_hex(&actual),
+            sha1: to_hex(&Sha1::digest(der)),
+            name: certificate_subject_cn(der).unwrap_or_default(),
+        }
+    };
+    Ok((tls_stream, server_public_key, identity))
+}
+
+const OID_COMMON_NAME: &[u8] = &[0x55, 0x04, 0x03];
+
+/// 从 X.509 DER 证书中提取主题 Common Name（使用最简 ASN.1 DER 解析，避免引入额外依赖）。
+fn certificate_subject_cn(der: &[u8]) -> Option<String> {
+    let (tag, cert_body, _) = der_read_tlv(der)?;
+    if tag != 0x30 {
+        return None;
     }
-    Ok((tls_stream, server_public_key, actual))
+    let (tag, tbs_body, _) = der_read_tlv(cert_body)?;
+    if tag != 0x30 {
+        return None;
+    }
+    let fields = der_children(tbs_body)?;
+    let offset = usize::from(fields.first().map(|(tag, _)| *tag) == Some(0xA0));
+    let subject = fields.get(offset + 4)?;
+    if subject.0 != 0x30 {
+        return None;
+    }
+    for (rdn_tag, rdn_body) in der_children(subject.1)? {
+        if rdn_tag != 0x31 {
+            continue;
+        }
+        for (atv_tag, atv_body) in der_children(rdn_body)? {
+            if atv_tag != 0x30 {
+                continue;
+            }
+            let parts = der_children(atv_body)?;
+            if parts.len() < 2 {
+                continue;
+            }
+            let (oid_tag, oid) = parts[0];
+            let (value_tag, value) = parts[1];
+            if oid_tag == 0x06 && oid == OID_COMMON_NAME {
+                if let Some(text) = der_decode_string(value_tag, value) {
+                    if !text.is_empty() {
+                        return Some(text);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn der_read_tlv(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+    let (&tag, rest) = input.split_first()?;
+    let (&first_len, rest) = rest.split_first()?;
+    let (len, rest) = if first_len & 0x80 == 0 {
+        (usize::from(first_len), rest)
+    } else {
+        let count = usize::from(first_len & 0x7f);
+        if count == 0 || count > 4 || rest.len() < count {
+            return None;
+        }
+        let mut len = 0usize;
+        for &byte in &rest[..count] {
+            len = len.checked_mul(256)?.checked_add(usize::from(byte))?;
+        }
+        (len, &rest[count..])
+    };
+    if rest.len() < len {
+        return None;
+    }
+    Some((tag, &rest[..len], &rest[len..]))
+}
+
+fn der_children(mut input: &[u8]) -> Option<Vec<(u8, &[u8])>> {
+    let mut out = Vec::new();
+    while !input.is_empty() {
+        let (tag, value, rest) = der_read_tlv(input)?;
+        out.push((tag, value));
+        input = rest;
+    }
+    Some(out)
+}
+
+fn der_decode_string(tag: u8, value: &[u8]) -> Option<String> {
+    match tag {
+        0x0C | 0x13 | 0x14 | 0x16 | 0x1A => std::str::from_utf8(value).ok().map(str::to_owned),
+        0x1E => {
+            if value.len() % 2 != 0 {
+                return None;
+            }
+            let units = value
+                .chunks_exact(2)
+                .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+                .collect::<Vec<_>>();
+            String::from_utf16(&units).ok()
+        }
+        0x1C => {
+            if value.len() % 4 != 0 {
+                return None;
+            }
+            value
+                .chunks_exact(4)
+                .map(|quad| {
+                    char::from_u32(u32::from_be_bytes([quad[0], quad[1], quad[2], quad[3]]))
+                })
+                .collect::<Option<String>>()
+        }
+        _ => None,
+    }
 }
 
 fn parse_sha256_hex(raw: &str) -> Result<[u8; 32]> {
@@ -2021,5 +2750,87 @@ mod tests {
                 InputOperation::MouseButtonPressed(RdpMouseButton::Right),
             ]
         ));
+    }
+
+    #[test]
+    fn maps_logon_error_notifications_to_end_reasons() {
+        let bad_password = || {
+            LogonErrorNotificationData::ErrorCode(
+                LogonErrorNotificationDataErrorCode::FailedBadPassword,
+            )
+        };
+        let warning =
+            || LogonErrorNotificationData::ErrorCode(LogonErrorNotificationDataErrorCode::Warning);
+        let reason = |error_type, error_data| {
+            logon_error_reason(&LogonErrorsInfo {
+                error_type,
+                error_data,
+            })
+        };
+        assert_eq!(
+            reason(
+                LogonErrorNotificationType::NtStatus(0xC000_006D),
+                bad_password()
+            ),
+            Some(RdpEndReason::Rejected)
+        );
+        assert_eq!(
+            reason(
+                LogonErrorNotificationType::NtStatus(0xC000_0234),
+                bad_password()
+            ),
+            Some(RdpEndReason::LockedOut)
+        );
+        assert_eq!(
+            reason(
+                LogonErrorNotificationType::NtStatus(0xC000_0072),
+                bad_password()
+            ),
+            Some(RdpEndReason::AccountRestricted)
+        );
+        assert_eq!(
+            reason(
+                LogonErrorNotificationType::NtStatus(0xC000_0071),
+                bad_password()
+            ),
+            Some(RdpEndReason::Expired)
+        );
+        assert_eq!(
+            reason(
+                LogonErrorNotificationType::NtStatus(0xC000_015B),
+                bad_password()
+            ),
+            Some(RdpEndReason::NoRights)
+        );
+        assert_eq!(
+            reason(LogonErrorNotificationType::AccessDenied, bad_password()),
+            Some(RdpEndReason::Rejected)
+        );
+        assert_eq!(
+            reason(
+                LogonErrorNotificationType::NoPermission,
+                LogonErrorNotificationData::SessionId(1)
+            ),
+            Some(RdpEndReason::NoRights)
+        );
+        assert_eq!(
+            reason(LogonErrorNotificationType::SessionTerminate, bad_password()),
+            Some(RdpEndReason::TakenOver)
+        );
+        assert_eq!(
+            reason(
+                LogonErrorNotificationType::NtStatus(0xC000_0001),
+                bad_password()
+            ),
+            Some(RdpEndReason::ProtocolError(0xC000_0001_u32 as i32))
+        );
+        assert_eq!(
+            reason(LogonErrorNotificationType::SessionBusyOptions, warning()),
+            None
+        );
+        assert_eq!(
+            reason(LogonErrorNotificationType::NtStatus(0xC000_006D), warning()),
+            None
+        );
     }
 }
