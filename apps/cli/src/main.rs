@@ -604,6 +604,24 @@ async fn main() -> anyhow::Result<()> {
                         RdpSessionEvent::EgfxFrameComplete { frame_id } => {
                             println!("RDP EGFX frame complete: {frame_id}");
                         }
+                        RdpSessionEvent::AudioPcm {
+                            sample_rate,
+                            channels,
+                            timestamp,
+                            pcm,
+                        } => {
+                            println!(
+                                "RDP audio PCM: {sample_rate}Hz {channels}ch {} samples ts={timestamp}",
+                                pcm.len()
+                            );
+                        }
+                        RdpSessionEvent::AudioVolume { left, right } => {
+                            println!("RDP audio volume: left={left} right={right}");
+                        }
+                        RdpSessionEvent::AudioPitch { pitch } => {
+                            println!("RDP audio pitch: {pitch}");
+                        }
+                        RdpSessionEvent::AudioClose => println!("RDP audio closed"),
                         RdpSessionEvent::PointerDefault
                         | RdpSessionEvent::PointerHidden
                         | RdpSessionEvent::PointerPosition { .. }

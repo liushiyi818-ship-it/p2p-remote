@@ -17,6 +17,8 @@ use ironrdp::displaycontrol::pdu::DisplayControlMonitorLayout;
 use ironrdp::dvc::encode_dvc_messages;
 use ironrdp::pdu::geometry::ExclusiveRectangle;
 use ironrdp::pdu::rdp::capability_sets::BitmapCodecs;
+use ironrdp::rdpsnd::pdu::{AudioFormat, WaveFormat};
+use ironrdp::rdpsnd::server::{NegotiatedFormat, RdpsndError, RdpsndServerHandler};
 use ironrdp_egfx::decode::{DecodedFrame, DecoderResult, H264Decoder};
 use ironrdp_egfx::pdu::{Avc420Region, CapabilitiesAdvertisePdu, CapabilitySet};
 use ironrdp_egfx::server::{GraphicsPipelineHandler, GraphicsPipelineServer};
@@ -24,12 +26,13 @@ use ironrdp_server::{
     BitmapUpdate, CliprdrServerFactory, Credentials, DesktopSize, DisplayContext, DisplayUpdate,
     EgfxServerMessage, GfxContext, GfxDvcBridge, GfxServerFactory, GfxServerHandle, KeyboardEvent,
     MouseButton as ServerMouseButton, MouseEvent, PixelFormat, RdpServer, RdpServerDisplay,
-    RdpServerDisplayUpdates, RdpServerHandle, RdpServerInputHandler, ServerEvent,
-    ServerEventSender, ServerResult, TlsIdentityCtx,
+    RdpServerDisplayUpdates, RdpServerHandle, RdpServerInputHandler, RdpsndServerMessage,
+    RdpsndTransport, ServerEvent, ServerEventSender, ServerResult, SoundServerFactory,
+    TlsIdentityCtx,
 };
 use ironrdp_svc::ChannelFlags;
 use pr_core::{CoreError, InputEvent};
-use pr_rdp::{RdpConfig, RdpRect, RdpSession, RdpSessionEvent};
+use pr_rdp::{RdpAudioFormat, RdpConfig, RdpRect, RdpSession, RdpSessionEvent};
 use tokio::sync::mpsc;
 
 const CERT_PEM: &str = "-----BEGIN CERTIFICATE-----
@@ -439,6 +442,154 @@ impl H264Decoder for FakeH264Decoder {
     }
 }
 
+#[derive(Debug)]
+struct TestSoundState {
+    transport: RdpsndTransport,
+    formats: Vec<AudioFormat>,
+    first_wave: Option<(Vec<u8>, u32)>,
+    sender: Mutex<Option<mpsc::UnboundedSender<ServerEvent>>>,
+    started: Mutex<Vec<(u32, u16, u16)>>,
+    confirms: Mutex<Vec<(u8, u16)>>,
+    stops: Mutex<u32>,
+}
+
+#[derive(Debug)]
+struct TestSoundFactory {
+    state: Arc<TestSoundState>,
+    sender: Option<mpsc::UnboundedSender<ServerEvent>>,
+}
+
+impl ServerEventSender for TestSoundFactory {
+    fn set_sender(&mut self, sender: mpsc::UnboundedSender<ServerEvent>) {
+        *self.state.sender.lock().unwrap() = Some(sender.clone());
+        self.sender = Some(sender);
+    }
+}
+
+impl SoundServerFactory for TestSoundFactory {
+    fn build_backend(&self) -> Box<dyn RdpsndServerHandler> {
+        Box::new(TestSoundHandler {
+            state: Arc::clone(&self.state),
+            formats: self.state.formats.clone(),
+            sender: self.sender.clone(),
+        })
+    }
+
+    fn transport(&self) -> RdpsndTransport {
+        self.state.transport
+    }
+}
+
+#[derive(Debug)]
+struct TestSoundHandler {
+    state: Arc<TestSoundState>,
+    formats: Vec<AudioFormat>,
+    sender: Option<mpsc::UnboundedSender<ServerEvent>>,
+}
+
+impl RdpsndServerHandler for TestSoundHandler {
+    fn get_formats(&self) -> &[AudioFormat] {
+        &self.formats
+    }
+
+    fn choose_format<'a>(
+        &mut self,
+        common: &'a [NegotiatedFormat],
+    ) -> Option<&'a NegotiatedFormat> {
+        common.first()
+    }
+
+    fn start(&mut self, format: &NegotiatedFormat) -> Result<(), Box<dyn RdpsndError>> {
+        let format = format.format();
+        self.state.started.lock().unwrap().push((
+            format.n_samples_per_sec,
+            format.n_channels,
+            format.bits_per_sample,
+        ));
+        if let (Some((data, ts)), Some(sender)) = (&self.state.first_wave, &self.sender) {
+            let _ = sender.send(ServerEvent::Rdpsnd(RdpsndServerMessage::Wave(
+                data.clone(),
+                *ts,
+            )));
+        }
+        Ok(())
+    }
+
+    fn stop(&mut self) {
+        *self.state.stops.lock().unwrap() += 1;
+    }
+
+    fn wave_confirm(&mut self, block_no: u8, timestamp: u16) {
+        self.state
+            .confirms
+            .lock()
+            .unwrap()
+            .push((block_no, timestamp));
+    }
+}
+
+fn pcm16_format(channels: u16, sample_rate: u32) -> AudioFormat {
+    AudioFormat {
+        format: WaveFormat::PCM,
+        n_channels: channels,
+        n_samples_per_sec: sample_rate,
+        n_avg_bytes_per_sec: sample_rate * u32::from(channels) * 2,
+        n_block_align: channels * 2,
+        bits_per_sample: 16,
+        data: None,
+    }
+}
+
+fn pcm16_bytes(samples: &[i16]) -> Vec<u8> {
+    samples
+        .iter()
+        .flat_map(|sample| sample.to_le_bytes())
+        .collect()
+}
+
+fn send_server_sound(state: &TestSoundState, message: RdpsndServerMessage) {
+    let guard = state.sender.lock().unwrap();
+    let sender = guard.as_ref().expect("sound event sender should be set");
+    sender
+        .send(ServerEvent::Rdpsnd(message))
+        .expect("failed to queue server sound event");
+}
+
+async fn next_audio_event(session: &mut RdpSession) -> RdpSessionEvent {
+    loop {
+        let events = tokio::time::timeout(Duration::from_secs(10), session.next_events())
+            .await
+            .expect("timed out waiting for RDP audio event")
+            .expect("RDP next_events failed while waiting for audio");
+        for event in events {
+            match event {
+                RdpSessionEvent::AudioPcm { .. }
+                | RdpSessionEvent::AudioVolume { .. }
+                | RdpSessionEvent::AudioPitch { .. }
+                | RdpSessionEvent::AudioClose => return event,
+                RdpSessionEvent::Terminate(reason) => {
+                    panic!("RDP session terminated while waiting for audio: {reason}")
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+async fn wait_for_wave_confirm(state: &TestSoundState) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if !state.confirms.lock().unwrap().is_empty() {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for server RDPSND wave confirm"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 struct RunningServer {
     addr: SocketAddr,
     handle: RdpServerHandle,
@@ -471,6 +622,7 @@ async fn spawn_rdp_server_inner(
     input_tx: Option<mpsc::UnboundedSender<RecordedInput>>,
     clipboard_factory: Option<Box<dyn CliprdrServerFactory>>,
     gfx_factory: Option<Box<dyn GfxServerFactory>>,
+    sound_factory: Option<Box<dyn SoundServerFactory>>,
 ) -> RunningServer {
     let (dir, cert_path, key_path) = temp_cert_paths();
     let identity = TlsIdentityCtx::init_from_paths(&cert_path, &key_path).unwrap();
@@ -500,6 +652,7 @@ async fn spawn_rdp_server_inner(
         .with_bitmap_codecs(BitmapCodecs(Vec::new()))
         .with_cliprdr_factory(clipboard_factory)
         .with_gfx_factory(gfx_factory)
+        .with_sound_factory(sound_factory)
         .build();
 
     let handle = server.handle().clone();
@@ -529,7 +682,7 @@ async fn spawn_rdp_server_inner(
 }
 
 async fn spawn_rdp_server(hybrid: bool) -> RunningServer {
-    spawn_rdp_server_inner(hybrid, None, None, None, None).await
+    spawn_rdp_server_inner(hybrid, None, None, None, None, None).await
 }
 
 async fn spawn_active_rdp_server(
@@ -541,7 +694,8 @@ async fn spawn_active_rdp_server(
 ) {
     let (updates_tx, updates_rx) = mpsc::unbounded_channel();
     let (input_tx, input_rx) = mpsc::unbounded_channel();
-    let server = spawn_rdp_server_inner(hybrid, Some(updates_rx), Some(input_tx), None, None).await;
+    let server =
+        spawn_rdp_server_inner(hybrid, Some(updates_rx), Some(input_tx), None, None, None).await;
     (server, updates_tx, input_rx)
 }
 
@@ -550,7 +704,34 @@ async fn spawn_egfx_rdp_server() -> (RunningServer, Arc<TestGfxState>) {
     let factory = TestGfxFactory {
         state: Arc::clone(&state),
     };
-    let server = spawn_rdp_server_inner(false, None, None, None, Some(Box::new(factory))).await;
+    let server =
+        spawn_rdp_server_inner(false, None, None, None, Some(Box::new(factory)), None).await;
+    (server, state)
+}
+
+async fn spawn_sound_rdp_server(
+    transport: RdpsndTransport,
+) -> (RunningServer, Arc<TestSoundState>) {
+    let wave_samples: Vec<i16> = vec![0x0102, -2, i16::MAX, i16::MIN, 0, 0x1234];
+    let state = Arc::new(TestSoundState {
+        transport,
+        formats: vec![
+            pcm16_format(1, 8_000),
+            pcm16_format(2, 48_000),
+            pcm16_format(2, 44_100),
+        ],
+        first_wave: Some((pcm16_bytes(&wave_samples), 0x0001_2345)),
+        sender: Mutex::new(None),
+        started: Mutex::new(Vec::new()),
+        confirms: Mutex::new(Vec::new()),
+        stops: Mutex::new(0),
+    });
+    let factory = TestSoundFactory {
+        state: Arc::clone(&state),
+        sender: None,
+    };
+    let server =
+        spawn_rdp_server_inner(false, None, None, None, None, Some(Box::new(factory))).await;
     (server, state)
 }
 
@@ -971,7 +1152,8 @@ async fn active_session_exchanges_unicode_clipboard_text() {
             notice_tx,
             sender: None,
         };
-        let server = spawn_rdp_server_inner(false, None, None, Some(Box::new(factory)), None).await;
+        let server =
+            spawn_rdp_server_inner(false, None, None, Some(Box::new(factory)), None, None).await;
         let mut cfg = default_config(server.addr);
         cfg.enable_nla = false;
         cfg.enable_clipboard = true;
@@ -1512,4 +1694,86 @@ async fn active_session_decodes_egfx_avc420_via_injected_h264_decoder() {
         server.stop();
     })
     .await;
+}
+
+async fn exercise_audio_playback(transport: RdpsndTransport) {
+    let (server, state) = spawn_sound_rdp_server(transport).await;
+    let mut cfg = default_config(server.addr);
+    cfg.enable_nla = false;
+    cfg.enable_audio = true;
+    let mut session = RdpSession::new(cfg);
+    session
+        .connect_with_timeout(PASSWORD, Duration::from_secs(15))
+        .await
+        .expect("pinned TLS audio session should connect");
+
+    let event = next_audio_event(&mut session).await;
+    let expected_samples = [0x0102, -2, i16::MAX, i16::MIN, 0, 0x1234];
+    match event {
+        RdpSessionEvent::AudioPcm {
+            sample_rate,
+            channels,
+            timestamp,
+            pcm,
+        } => {
+            assert_eq!((sample_rate, channels), (48_000, 2));
+            assert_eq!(timestamp, 0x0001_2345);
+            assert_eq!(pcm, expected_samples);
+        }
+        other => panic!("expected first RDP audio PCM event, got {other:?}"),
+    }
+    assert_eq!(
+        session.audio_format(),
+        Some(RdpAudioFormat {
+            sample_rate: 48_000,
+            channels: 2,
+        })
+    );
+    assert_eq!(session.audio_decoded_chunks(), 1);
+    assert_eq!(
+        *state.started.lock().unwrap(),
+        vec![(48_000, 2, 16)],
+        "server should negotiate the first common PCM format"
+    );
+    wait_for_wave_confirm(&state).await;
+    let confirms = state.confirms.lock().unwrap().clone();
+    assert_eq!(confirms.len(), 1, "expected one wave confirm: {confirms:?}");
+    assert_eq!(confirms[0].0, 0, "first wave should use block number 0");
+
+    send_server_sound(
+        &state,
+        RdpsndServerMessage::SetVolume {
+            left: 0x1234,
+            right: 0x5678,
+        },
+    );
+    let event = next_audio_event(&mut session).await;
+    assert!(
+        matches!(
+            event,
+            RdpSessionEvent::AudioVolume {
+                left: 0x1234,
+                right: 0x5678
+            }
+        ),
+        "expected audio volume event, got {event:?}"
+    );
+
+    send_server_sound(&state, RdpsndServerMessage::Close);
+    let event = next_audio_event(&mut session).await;
+    assert!(
+        matches!(event, RdpSessionEvent::AudioClose),
+        "expected audio close event, got {event:?}"
+    );
+    server.stop();
+}
+
+#[tokio::test]
+async fn active_session_decodes_static_rdpsnd_audio() {
+    run_local(exercise_audio_playback(RdpsndTransport::Static)).await;
+}
+
+#[tokio::test]
+async fn active_session_decodes_dynamic_audio_playback_channel() {
+    run_local(exercise_audio_playback(RdpsndTransport::Dynamic)).await;
 }
