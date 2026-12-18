@@ -595,6 +595,12 @@ async fn main() -> anyhow::Result<()> {
                         ),
                         RdpSessionEvent::LogonComplete => println!("RDP logon complete"),
                         RdpSessionEvent::SessionId(id) => println!("RDP session id: {id}"),
+                        RdpSessionEvent::ClipboardText { text } => {
+                            println!(
+                                "RDP clipboard text received: {} chars",
+                                text.chars().count()
+                            );
+                        }
                         RdpSessionEvent::PointerDefault
                         | RdpSessionEvent::PointerHidden
                         | RdpSessionEvent::PointerPosition { .. }

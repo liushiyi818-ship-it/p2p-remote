@@ -7,9 +7,16 @@
 
 pub use ironrdp;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use ironrdp::cliprdr::backend::CliprdrBackend;
+use ironrdp::cliprdr::pdu::{
+    ClipboardFormat, ClipboardFormatId, ClipboardGeneralCapabilityFlags, FileContentsRequest,
+    FileContentsResponse, FormatDataRequest, FormatDataResponse, LockDataId,
+    OwnedFormatDataResponse,
+};
+use ironrdp::cliprdr::CliprdrClient;
 use ironrdp::connector::{
     AudioPlaybackMode, BitmapConfig, ClientConnector, Config as ConnectorConfig, Credentials,
     DesktopSize, ServerName,
@@ -188,8 +195,118 @@ pub enum RdpSessionEvent {
     },
     LogonComplete,
     SessionId(u32),
+    /// 服务端剪贴板的 Unicode 文本（响应本端粘贴请求后解码得到）。
+    ClipboardText {
+        text: String,
+    },
     DeactivateAll,
     Terminate(String),
+}
+
+#[derive(Debug)]
+enum ClipboardEvent {
+    RemoteText(String),
+}
+
+#[derive(Debug, Default)]
+struct ClipboardShared {
+    ready: bool,
+    local_text: Option<String>,
+    format_list_pending: bool,
+    pending_rebroadcast: bool,
+    remote_text_pending: bool,
+    pending_responses: Vec<OwnedFormatDataResponse>,
+    events: Vec<ClipboardEvent>,
+}
+
+/// 仅支持 Unicode 文本（CF_UNICODETEXT）的 CLIPRDR 后端。
+#[derive(Debug)]
+struct RdpClipboardBackend {
+    shared: Arc<Mutex<ClipboardShared>>,
+    temp_dir: String,
+}
+
+impl RdpClipboardBackend {
+    fn new(shared: Arc<Mutex<ClipboardShared>>) -> Self {
+        let mut temp_dir = std::env::temp_dir().to_string_lossy().into_owned();
+        if temp_dir.is_empty() || temp_dir.encode_utf16().count() >= 259 {
+            temp_dir = ".".to_owned();
+        }
+        Self { shared, temp_dir }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, ClipboardShared> {
+        self.shared.lock().expect("clipboard state poisoned")
+    }
+}
+
+ironrdp::core::impl_as_any!(RdpClipboardBackend);
+
+impl CliprdrBackend for RdpClipboardBackend {
+    fn temporary_directory(&self) -> &str {
+        &self.temp_dir
+    }
+
+    fn client_capabilities(&self) -> ClipboardGeneralCapabilityFlags {
+        ClipboardGeneralCapabilityFlags::USE_LONG_FORMAT_NAMES
+    }
+
+    fn on_ready(&mut self) {
+        let mut state = self.lock();
+        state.ready = true;
+        if state.pending_rebroadcast {
+            state.pending_rebroadcast = false;
+            state.format_list_pending = true;
+        }
+    }
+
+    fn on_request_format_list(&mut self) {
+        let mut state = self.lock();
+        state.pending_rebroadcast = false;
+        state.format_list_pending = true;
+    }
+
+    fn on_process_negotiated_capabilities(
+        &mut self,
+        _capabilities: ClipboardGeneralCapabilityFlags,
+    ) {
+    }
+
+    fn on_remote_copy(&mut self, available_formats: &[ClipboardFormat]) {
+        let mut state = self.lock();
+        state.remote_text_pending = available_formats
+            .iter()
+            .any(|format| format.id() == ClipboardFormatId::CF_UNICODETEXT);
+    }
+
+    fn on_format_data_request(&mut self, request: FormatDataRequest) {
+        let response = if request.format == ClipboardFormatId::CF_UNICODETEXT {
+            match &self.lock().local_text {
+                Some(text) => OwnedFormatDataResponse::new_unicode_string(text),
+                None => OwnedFormatDataResponse::new_error(),
+            }
+        } else {
+            OwnedFormatDataResponse::new_error()
+        };
+        self.lock().pending_responses.push(response);
+    }
+
+    fn on_format_data_response(&mut self, response: FormatDataResponse<'_>) {
+        if response.is_error() {
+            return;
+        }
+        if let Ok(text) = response.to_unicode_string() {
+            self.lock().events.push(ClipboardEvent::RemoteText(text));
+        }
+    }
+
+    fn on_file_contents_request(&mut self, _request: FileContentsRequest) {}
+
+    fn on_file_contents_response(&mut self, _response: FileContentsResponse<'_>) {}
+
+    fn on_lock(&mut self, _data_id: LockDataId) {}
+
+    fn on_unlock(&mut self, _data_id: LockDataId) {}
 }
 
 /// 读取一帧完整 TPKT 报文（4 字节头 + 载荷）。
@@ -242,6 +359,7 @@ pub struct RdpSession {
     active_stage: Option<ActiveStage>,
     image: Option<DecodedImage>,
     input: InputDatabase,
+    clipboard: Option<Arc<Mutex<ClipboardShared>>>,
     fastpath_input_supported: bool,
 }
 
@@ -267,6 +385,7 @@ impl RdpSession {
             active_stage: None,
             image: None,
             input: InputDatabase::new(),
+            clipboard: None,
             fastpath_input_supported: false,
         }
     }
@@ -401,8 +520,187 @@ impl RdpSession {
         }
         if terminated {
             self.clear_active();
+            return Ok(events);
         }
+        if let Err(err) = self.flush_clipboard_outgoing().await {
+            self.clear_active();
+            return Err(err);
+        }
+        self.collect_clipboard_events(&mut events);
         Ok(events)
+    }
+
+    /// 更新本端剪贴板文本并通知服务端（需 `RdpConfig::enable_clipboard`）。
+    pub async fn set_local_clipboard_text(&mut self, text: impl Into<String>) -> Result<()> {
+        if !self.is_connected() || self.active_stage.is_none() {
+            return Err(CoreError::Protocol("RDP session is not active".into()));
+        }
+        let shared = self
+            .clipboard
+            .as_ref()
+            .ok_or_else(|| CoreError::Protocol("RDP clipboard is not enabled".into()))?
+            .clone();
+        let ready = {
+            let mut state = shared.lock().expect("clipboard state poisoned");
+            state.local_text = Some(text.into());
+            if state.ready {
+                state.format_list_pending = true;
+            } else {
+                state.pending_rebroadcast = true;
+            }
+            state.ready
+        };
+        if ready {
+            self.flush_clipboard_outgoing().await?;
+        }
+        Ok(())
+    }
+
+    /// 将剪贴板处理器与共享后端状态产生的待发送 PDU 编码并写入帧流。
+    async fn flush_clipboard_outgoing(&mut self) -> Result<()> {
+        let Some(shared) = self.clipboard.clone() else {
+            return Ok(());
+        };
+        if self.active_stage.is_none() {
+            return Ok(());
+        }
+
+        let responses: Vec<OwnedFormatDataResponse> = {
+            let mut state = shared.lock().expect("clipboard state poisoned");
+            std::mem::take(&mut state.pending_responses)
+        };
+        for response in responses {
+            let frame = {
+                let stage = self
+                    .active_stage
+                    .as_mut()
+                    .ok_or_else(|| CoreError::Protocol("RDP session is not active".into()))?;
+                let messages = {
+                    let cliprdr =
+                        stage
+                            .get_svc_processor_mut::<CliprdrClient>()
+                            .ok_or_else(|| {
+                                CoreError::Protocol("RDP clipboard channel is not available".into())
+                            })?;
+                    cliprdr.submit_format_data(response).map_err(|err| {
+                        CoreError::Protocol(format!("RDP clipboard submit failed: {err}"))
+                    })?
+                };
+                stage
+                    .process_svc_processor_messages::<CliprdrClient>(messages)
+                    .map_err(|err| {
+                        CoreError::Protocol(format!("RDP clipboard encode failed: {err}"))
+                    })?
+            };
+            self.write_frame(&frame).await?;
+        }
+
+        let (send_format_list, local_text) = {
+            let mut state = shared.lock().expect("clipboard state poisoned");
+            let pending = state.format_list_pending;
+            if pending {
+                state.format_list_pending = false;
+            }
+            (pending, state.local_text.clone())
+        };
+        if send_format_list {
+            let formats = if local_text.is_some() {
+                vec![ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT)]
+            } else {
+                Vec::new()
+            };
+            let frame = {
+                let stage = self
+                    .active_stage
+                    .as_mut()
+                    .ok_or_else(|| CoreError::Protocol("RDP session is not active".into()))?;
+                let messages = {
+                    let cliprdr =
+                        stage
+                            .get_svc_processor_mut::<CliprdrClient>()
+                            .ok_or_else(|| {
+                                CoreError::Protocol("RDP clipboard channel is not available".into())
+                            })?;
+                    cliprdr.initiate_copy(&formats).map_err(|err| {
+                        CoreError::Protocol(format!("RDP clipboard format list failed: {err}"))
+                    })?
+                };
+                stage
+                    .process_svc_processor_messages::<CliprdrClient>(messages)
+                    .map_err(|err| {
+                        CoreError::Protocol(format!("RDP clipboard encode failed: {err}"))
+                    })?
+            };
+            self.write_frame(&frame).await?;
+        }
+
+        let ready = {
+            let stage = self
+                .active_stage
+                .as_mut()
+                .ok_or_else(|| CoreError::Protocol("RDP session is not active".into()))?;
+            stage
+                .get_svc_processor::<CliprdrClient>()
+                .is_some_and(CliprdrClient::is_ready)
+        };
+        if ready {
+            let request_text = {
+                let mut state = shared.lock().expect("clipboard state poisoned");
+                let pending = state.remote_text_pending;
+                if pending {
+                    state.remote_text_pending = false;
+                }
+                pending
+            };
+            if request_text {
+                let frame =
+                    {
+                        let stage = self.active_stage.as_mut().ok_or_else(|| {
+                            CoreError::Protocol("RDP session is not active".into())
+                        })?;
+                        let messages = {
+                            let cliprdr = stage
+                                .get_svc_processor_mut::<CliprdrClient>()
+                                .ok_or_else(|| {
+                                    CoreError::Protocol(
+                                        "RDP clipboard channel is not available".into(),
+                                    )
+                                })?;
+                            cliprdr
+                                .initiate_paste(ClipboardFormatId::CF_UNICODETEXT)
+                                .map_err(|err| {
+                                    CoreError::Protocol(format!(
+                                        "RDP clipboard paste request failed: {err}"
+                                    ))
+                                })?
+                        };
+                        stage
+                            .process_svc_processor_messages::<CliprdrClient>(messages)
+                            .map_err(|err| {
+                                CoreError::Protocol(format!("RDP clipboard encode failed: {err}"))
+                            })?
+                    };
+                self.write_frame(&frame).await?;
+            }
+        }
+        Ok(())
+    }
+
+    fn collect_clipboard_events(&self, events: &mut Vec<RdpSessionEvent>) {
+        let Some(shared) = &self.clipboard else {
+            return;
+        };
+        let queued: Vec<ClipboardEvent> = {
+            let mut state = shared.lock().expect("clipboard state poisoned");
+            std::mem::take(&mut state.events)
+        };
+        for event in queued {
+            match event {
+                ClipboardEvent::RemoteText(text) => {
+                    events.push(RdpSessionEvent::ClipboardText { text });
+                }
+            }
+        }
     }
 
     /// 将 UI 统一输入事件编码为 RDP Fast-Path 输入并发送到服务端。
@@ -475,6 +773,7 @@ impl RdpSession {
         self.framed = None;
         self.active_stage = None;
         self.input = InputDatabase::new();
+        self.clipboard = None;
         self.fastpath_input_supported = false;
     }
 
@@ -545,6 +844,13 @@ impl RdpSession {
 
         let mut connector =
             ClientConnector::new(self.build_connector_config(password), client_addr);
+        let mut clipboard = None;
+        if self.config.enable_clipboard {
+            let shared = Arc::new(Mutex::new(ClipboardShared::default()));
+            let backend = RdpClipboardBackend::new(Arc::clone(&shared));
+            connector = connector.with_static_channel(CliprdrClient::new(Box::new(backend)));
+            clipboard = Some(shared);
+        }
         let mut framed = TokioFramed::new(tcp);
         let should_upgrade = ironrdp_tokio::connect_begin(&mut framed, &mut connector)
             .await
@@ -608,6 +914,7 @@ impl RdpSession {
         self.active_stage = Some(active_stage);
         self.image = Some(image);
         self.input = InputDatabase::new();
+        self.clipboard = clipboard;
         self.fastpath_input_supported = fastpath_input_supported;
         Ok(info)
     }

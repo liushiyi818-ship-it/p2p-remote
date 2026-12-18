@@ -3,14 +3,22 @@
 use std::net::SocketAddr;
 use std::num::{NonZeroU16, NonZeroUsize};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use ironrdp::cliprdr::backend::{ClipboardMessage, CliprdrBackend, CliprdrBackendFactory};
+use ironrdp::cliprdr::pdu::{
+    ClipboardFormat, ClipboardFormatId, ClipboardGeneralCapabilityFlags, FileContentsRequest,
+    FileContentsResponse, FormatDataRequest, FormatDataResponse, LockDataId,
+    OwnedFormatDataResponse,
+};
 use ironrdp::pdu::rdp::capability_sets::BitmapCodecs;
 use ironrdp_server::{
-    BitmapUpdate, Credentials, DesktopSize, DisplayContext, DisplayUpdate, KeyboardEvent,
-    MouseButton as ServerMouseButton, MouseEvent, PixelFormat, RdpServer, RdpServerDisplay,
-    RdpServerDisplayUpdates, RdpServerHandle, RdpServerInputHandler, ServerResult, TlsIdentityCtx,
+    BitmapUpdate, CliprdrServerFactory, Credentials, DesktopSize, DisplayContext, DisplayUpdate,
+    KeyboardEvent, MouseButton as ServerMouseButton, MouseEvent, PixelFormat, RdpServer,
+    RdpServerDisplay, RdpServerDisplayUpdates, RdpServerHandle, RdpServerInputHandler, ServerEvent,
+    ServerEventSender, ServerResult, TlsIdentityCtx,
 };
 use pr_core::{CoreError, InputEvent};
 use pr_rdp::{RdpConfig, RdpRect, RdpSession, RdpSessionEvent};
@@ -139,6 +147,135 @@ impl RdpServerInputHandler for RecordingInput {
     }
 }
 
+#[derive(Debug, Default)]
+struct TestServerClipboardState {
+    server_text: Option<String>,
+}
+
+#[derive(Debug)]
+enum ServerClipboardNotice {
+    Ready,
+    RemoteFormats(Vec<u32>),
+    ReceivedText(String),
+}
+
+struct TestClipboardFactory {
+    state: Arc<Mutex<TestServerClipboardState>>,
+    notice_tx: mpsc::UnboundedSender<ServerClipboardNotice>,
+    sender: Option<tokio::sync::mpsc::UnboundedSender<ServerEvent>>,
+}
+
+impl CliprdrBackendFactory for TestClipboardFactory {
+    fn build_cliprdr_backend(&self) -> Box<dyn CliprdrBackend> {
+        Box::new(TestServerClipboardBackend {
+            state: Arc::clone(&self.state),
+            notice_tx: self.notice_tx.clone(),
+            sender: self.sender.clone(),
+        })
+    }
+}
+
+impl ServerEventSender for TestClipboardFactory {
+    fn set_sender(&mut self, sender: tokio::sync::mpsc::UnboundedSender<ServerEvent>) {
+        self.sender = Some(sender);
+    }
+}
+
+impl CliprdrServerFactory for TestClipboardFactory {}
+
+#[derive(Debug)]
+struct TestServerClipboardBackend {
+    state: Arc<Mutex<TestServerClipboardState>>,
+    notice_tx: mpsc::UnboundedSender<ServerClipboardNotice>,
+    sender: Option<tokio::sync::mpsc::UnboundedSender<ServerEvent>>,
+}
+
+ironrdp::core::impl_as_any!(TestServerClipboardBackend);
+
+impl TestServerClipboardBackend {
+    fn send_clipboard_message(&self, message: ClipboardMessage) {
+        if let Some(sender) = &self.sender {
+            let _ = sender.send(ServerEvent::Clipboard(message));
+        }
+    }
+}
+
+impl CliprdrBackend for TestServerClipboardBackend {
+    fn temporary_directory(&self) -> &str {
+        "."
+    }
+
+    fn client_capabilities(&self) -> ClipboardGeneralCapabilityFlags {
+        ClipboardGeneralCapabilityFlags::USE_LONG_FORMAT_NAMES
+    }
+
+    fn on_ready(&mut self) {
+        let _ = self.notice_tx.send(ServerClipboardNotice::Ready);
+        if self.state.lock().unwrap().server_text.is_some() {
+            self.send_clipboard_message(ClipboardMessage::SendInitiateCopy(vec![
+                ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT),
+            ]));
+        }
+    }
+
+    fn on_request_format_list(&mut self) {}
+
+    fn on_process_negotiated_capabilities(
+        &mut self,
+        _capabilities: ClipboardGeneralCapabilityFlags,
+    ) {
+    }
+
+    fn on_remote_copy(&mut self, available_formats: &[ClipboardFormat]) {
+        let ids: Vec<u32> = available_formats
+            .iter()
+            .map(|format| format.id().value())
+            .collect();
+        let has_text = available_formats
+            .iter()
+            .any(|format| format.id() == ClipboardFormatId::CF_UNICODETEXT);
+        let _ = self
+            .notice_tx
+            .send(ServerClipboardNotice::RemoteFormats(ids));
+        if has_text {
+            self.send_clipboard_message(ClipboardMessage::SendInitiatePaste(
+                ClipboardFormatId::CF_UNICODETEXT,
+            ));
+        }
+    }
+
+    fn on_format_data_request(&mut self, request: FormatDataRequest) {
+        let response = if request.format == ClipboardFormatId::CF_UNICODETEXT {
+            match self.state.lock().unwrap().server_text.clone() {
+                Some(text) => OwnedFormatDataResponse::new_unicode_string(&text),
+                None => OwnedFormatDataResponse::new_error(),
+            }
+        } else {
+            OwnedFormatDataResponse::new_error()
+        };
+        self.send_clipboard_message(ClipboardMessage::SendFormatData(response));
+    }
+
+    fn on_format_data_response(&mut self, response: FormatDataResponse<'_>) {
+        if response.is_error() {
+            return;
+        }
+        if let Ok(text) = response.to_unicode_string() {
+            let _ = self
+                .notice_tx
+                .send(ServerClipboardNotice::ReceivedText(text));
+        }
+    }
+
+    fn on_file_contents_request(&mut self, _request: FileContentsRequest) {}
+
+    fn on_file_contents_response(&mut self, _response: FileContentsResponse<'_>) {}
+
+    fn on_lock(&mut self, _data_id: LockDataId) {}
+
+    fn on_unlock(&mut self, _data_id: LockDataId) {}
+}
+
 struct RunningServer {
     addr: SocketAddr,
     handle: RdpServerHandle,
@@ -168,6 +305,7 @@ async fn spawn_rdp_server_inner(
     hybrid: bool,
     updates_rx: Option<mpsc::UnboundedReceiver<DisplayUpdate>>,
     input_tx: Option<mpsc::UnboundedSender<RecordedInput>>,
+    clipboard_factory: Option<Box<dyn CliprdrServerFactory>>,
 ) -> RunningServer {
     let (dir, cert_path, key_path) = temp_cert_paths();
     let identity = TlsIdentityCtx::init_from_paths(&cert_path, &key_path).unwrap();
@@ -184,6 +322,7 @@ async fn spawn_rdp_server_inner(
         .with_input_handler(RecordingInput { tx: input_tx })
         .with_display_handler(TestDisplay { updates_rx })
         .with_bitmap_codecs(BitmapCodecs(Vec::new()))
+        .with_cliprdr_factory(clipboard_factory)
         .build();
 
     let handle = server.handle().clone();
@@ -206,7 +345,7 @@ async fn spawn_rdp_server_inner(
 }
 
 async fn spawn_rdp_server(hybrid: bool) -> RunningServer {
-    spawn_rdp_server_inner(hybrid, None, None).await
+    spawn_rdp_server_inner(hybrid, None, None, None).await
 }
 
 async fn spawn_active_rdp_server(
@@ -218,7 +357,7 @@ async fn spawn_active_rdp_server(
 ) {
     let (updates_tx, updates_rx) = mpsc::unbounded_channel();
     let (input_tx, input_rx) = mpsc::unbounded_channel();
-    let server = spawn_rdp_server_inner(hybrid, Some(updates_rx), Some(input_tx)).await;
+    let server = spawn_rdp_server_inner(hybrid, Some(updates_rx), Some(input_tx), None).await;
     (server, updates_tx, input_rx)
 }
 
@@ -622,6 +761,98 @@ async fn active_session_forwards_pointer_and_keyboard_input() {
 
         assert!(input_rx.try_recv().is_err());
         session.release_all_input().await.unwrap();
+        server.stop();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn active_session_exchanges_unicode_clipboard_text() {
+    run_local(async {
+        let state = Arc::new(Mutex::new(TestServerClipboardState {
+            server_text: Some("来自服务端的剪贴板文本".to_owned()),
+        }));
+        let (notice_tx, mut notice_rx) = mpsc::unbounded_channel();
+        let factory = TestClipboardFactory {
+            state: Arc::clone(&state),
+            notice_tx,
+            sender: None,
+        };
+        let server = spawn_rdp_server_inner(false, None, None, Some(Box::new(factory))).await;
+        let mut cfg = default_config(server.addr);
+        cfg.enable_nla = false;
+        cfg.enable_clipboard = true;
+        let mut session = RdpSession::new(cfg);
+        session
+            .connect_with_timeout(PASSWORD, Duration::from_secs(15))
+            .await
+            .expect("pinned TLS clipboard session should connect");
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let mut server_text = None;
+        while server_text.is_none() {
+            let events = tokio::time::timeout_at(deadline, session.next_events())
+                .await
+                .expect("timed out waiting for server clipboard text")
+                .expect("RDP next_events failed");
+            for event in events {
+                match event {
+                    RdpSessionEvent::ClipboardText { text } => server_text = Some(text),
+                    RdpSessionEvent::Terminate(reason) => {
+                        panic!("RDP session terminated during clipboard exchange: {reason}")
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(
+            server_text.as_deref(),
+            Some("来自服务端的剪贴板文本"),
+            "client should decode UTF-16 clipboard text from the server"
+        );
+        let mut server_ready = false;
+        let mut remote_formats = Vec::new();
+        while let Ok(notice) = notice_rx.try_recv() {
+            match notice {
+                ServerClipboardNotice::Ready => server_ready = true,
+                ServerClipboardNotice::RemoteFormats(ids) => remote_formats.extend(ids),
+                ServerClipboardNotice::ReceivedText(_) => {}
+            }
+        }
+        assert!(server_ready, "server clipboard channel should become ready");
+
+        session
+            .set_local_clipboard_text("来自客户端的剪贴板文本")
+            .await
+            .expect("setting local clipboard text should send CLIPRDR FormatList");
+
+        let received = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                tokio::select! {
+                    notice = notice_rx.recv() => {
+                        match notice.expect("clipboard notice channel closed") {
+                            ServerClipboardNotice::ReceivedText(text) => break text,
+                            ServerClipboardNotice::Ready => {}
+                            ServerClipboardNotice::RemoteFormats(ids) => remote_formats.extend(ids),
+                        }
+                    }
+                    events = session.next_events() => {
+                        for event in events.expect("RDP next_events failed") {
+                            if let RdpSessionEvent::Terminate(reason) = event {
+                                panic!("RDP session terminated during clipboard upload: {reason}");
+                            }
+                        }
+                    }
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for server to receive client clipboard text");
+        assert_eq!(received, "来自客户端的剪贴板文本");
+        assert!(
+            remote_formats.contains(&ClipboardFormatId::CF_UNICODETEXT.value()),
+            "client should advertise CF_UNICODETEXT, got {remote_formats:?}"
+        );
         server.stop();
     })
     .await;
