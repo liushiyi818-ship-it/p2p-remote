@@ -5,7 +5,9 @@ use std::time::Duration;
 use anyhow::Context;
 use clap::{Parser, Subcommand};
 use pr_apple::perform_handshake;
+use pr_core::ProtocolKind;
 use pr_discovery::discover_lan;
+use pr_ffi::{DeviceProfile, DeviceStore};
 use pr_net::connect_tcp_with_timeout;
 use pr_rdp::{RdpConfig, RdpSession, DEFAULT_RDP_PORT};
 use pr_ssh::{read_ssh_banner, DEFAULT_SSH_PORT};
@@ -65,12 +67,64 @@ enum Commands {
         #[arg(short, long, default_value_t = DEFAULT_SSH_PORT)]
         port: u16,
     },
+    /// 管理本地持久化设备库（JSON，零明文凭据）
+    Devices {
+        #[command(subcommand)]
+        action: DeviceAction,
+    },
     /// 列出局域网发现的远程主机（mDNS: _rfb._tcp / _rdp._tcp）
     List {
         /// 扫描超时时间（秒）
         #[arg(short, long, default_value_t = 3)]
         timeout_secs: u64,
     },
+}
+
+#[derive(Debug, Subcommand)]
+enum DeviceAction {
+    /// 列出已保存设备
+    List {
+        #[arg(long, default_value = "devices.json")]
+        file: PathBuf,
+    },
+    /// 新增或更新设备记录
+    Add {
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        host: String,
+        /// 协议类型：apple | rdp | vnc | ssh
+        #[arg(long, default_value = "apple")]
+        protocol: String,
+        #[arg(long)]
+        port: Option<u16>,
+        #[arg(long)]
+        user: Option<String>,
+        #[arg(long, default_value = "默认分组")]
+        group: String,
+        #[arg(long, default_value_t = true)]
+        h264_only: bool,
+        #[arg(long, default_value = "devices.json")]
+        file: PathBuf,
+    },
+    /// 按 ID 删除设备
+    Remove {
+        id: String,
+        #[arg(long, default_value = "devices.json")]
+        file: PathBuf,
+    },
+}
+
+fn parse_protocol(raw: &str) -> anyhow::Result<(ProtocolKind, u16)> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "apple" | "rfb-apple" => Ok((ProtocolKind::AppleScreenSharing, 5900)),
+        "rdp" => Ok((ProtocolKind::Rdp, DEFAULT_RDP_PORT)),
+        "vnc" => Ok((ProtocolKind::Vnc, DEFAULT_VNC_PORT)),
+        "ssh" => Ok((ProtocolKind::Ssh, DEFAULT_SSH_PORT)),
+        other => anyhow::bail!("unsupported protocol '{other}', expected apple|rdp|vnc|ssh"),
+    }
 }
 
 fn resolve_addr(host: &str, port: u16) -> anyhow::Result<SocketAddr> {
@@ -136,6 +190,56 @@ async fn main() -> anyhow::Result<()> {
             let banner = read_ssh_banner(&mut stream).await?;
             println!("SSH Probe OK -> {host}:{port}, banner={banner}");
         }
+        Commands::Devices { action } => match action {
+            DeviceAction::List { file } => {
+                let store = DeviceStore::load(&file)?;
+                if store.devices.is_empty() {
+                    println!("No saved devices in {}.", file.display());
+                } else {
+                    for d in store.devices {
+                        println!(
+                            "{}\t{:?}\t{}\t{}:{}\t[{}]",
+                            d.id, d.protocol, d.name, d.host, d.port, d.group
+                        );
+                    }
+                }
+            }
+            DeviceAction::Add {
+                id,
+                name,
+                host,
+                protocol,
+                port,
+                user,
+                group,
+                h264_only,
+                file,
+            } => {
+                let (proto, default_port) = parse_protocol(&protocol)?;
+                let mut store = DeviceStore::load(&file)?;
+                store.upsert(DeviceProfile {
+                    id: id.clone(),
+                    name,
+                    host,
+                    port: port.unwrap_or(default_port),
+                    protocol: proto,
+                    username: user,
+                    group,
+                    h264_only,
+                });
+                store.save(&file)?;
+                println!("Saved device '{id}' -> {}", file.display());
+            }
+            DeviceAction::Remove { id, file } => {
+                let mut store = DeviceStore::load(&file)?;
+                if store.remove(&id) {
+                    store.save(&file)?;
+                    println!("Removed device '{id}' from {}", file.display());
+                } else {
+                    println!("Device '{id}' not found in {}", file.display());
+                }
+            }
+        },
         Commands::List { timeout_secs } => {
             let hosts = discover_lan(Duration::from_secs(timeout_secs)).await?;
             if hosts.is_empty() {

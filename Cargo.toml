@@ -32,6 +32,7 @@ pr-ssh = { path = "crates/pr-ssh" }
 pr-decode = { path = "crates/pr-decode" }
 pr-net = { path = "crates/pr-net" }
 pr-discovery = { path = "crates/pr-discovery" }
+pr-ffi = { path = "crates/pr-ffi" }
 
 # Async & error handling
 tokio = { version = "1", features = ["full"] }
