@@ -377,7 +377,7 @@ where
         if is_tls_error {
             CoreError::Auth(format!("VeNCrypt TLS handshake failed: {e}"))
         } else {
-            CoreError::Io(e)
+            CoreError::Io(e.to_string())
         }
     })
 }

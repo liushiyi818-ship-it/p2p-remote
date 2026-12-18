@@ -1,3 +1,6 @@
+import 'dart:convert';
+
+import 'package:crypto/crypto.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:p2p_remote_flutter/src/bridge/pr_ffi_api.dart';
@@ -5,10 +8,12 @@ import 'package:p2p_remote_flutter/src/models/device.dart';
 import 'package:p2p_remote_flutter/src/ui/device_list_page.dart';
 import 'package:p2p_remote_flutter/src/ui/host_trust_dialog.dart';
 import 'package:p2p_remote_flutter/src/ui/p2p_page.dart';
+import 'package:p2p_remote_flutter/src/ui/session_page.dart';
 import 'package:p2p_remote_flutter/src/ui/settings_page.dart';
 
 void main() {
-  test('DiscoveredDevice parses Rust FFI JSON and converts to RemoteDevice', () {
+  test('DiscoveredDevice parses Rust FFI JSON and converts to RemoteDevice',
+      () {
     final item = DiscoveredDevice.fromJson({
       'instance_name': 'Lab Mac',
       'hostname': 'lab-mac.local',
@@ -23,12 +28,23 @@ void main() {
     expect(device.toConnectConfigJson()['protocol'], 'AppleScreenSharing');
   });
 
-  test('MockPrFfiBridge manages session lifecycle, discovery and resize', () async {
+  test('MockPrFfiBridge manages session lifecycle, discovery and resize',
+      () async {
     final bridge = MockPrFfiBridge();
     final found = await bridge.discoverLanDevices();
     expect(found, isNotEmpty);
 
-    final sid = await bridge.createSession(found.first.toRemoteDevice());
+    final sid = await bridge.createSession(
+      found.first.toRemoteDevice(),
+      password: 'memory-only',
+      tlsCertSha256Pins: const ['aa'],
+    );
+    final events = await bridge.drainSessionEvents(sid);
+    expect(events, hasLength(2));
+    expect(events.first, isA<SessionConnecting>());
+    final connected = events.last as SessionConnected;
+    expect((connected.width, connected.height), (1920, 1080));
+    expect(await bridge.drainSessionEvents(sid), isEmpty);
     final attached = await bridge.attachExternalTexture(sid, 7);
     expect(attached.textureId, 7);
 
@@ -42,9 +58,404 @@ void main() {
 
     await bridge.closeSession(sid);
     expect(await bridge.listSnapshots(), isEmpty);
+    await expectLater(
+      bridge.drainSessionEvents(sid),
+      throwsStateError,
+    );
   });
 
-  test('P2P configs match Rust FFI JSON and mock tunnels expose direct/relay state',
+  testWidgets(
+      'SessionPage prompts for credentials, polls events and shows disconnect reason',
+      (tester) async {
+    final bridge = MockPrFfiBridge();
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Builder(
+          builder: (context) => ElevatedButton(
+            onPressed: () {
+              Navigator.of(context).push(
+                MaterialPageRoute<void>(
+                  builder: (_) => SessionPage(
+                    device: const RemoteDevice(
+                      id: 'lab-vnc',
+                      name: '实验室 VNC',
+                      host: '192.168.1.40',
+                      port: 5900,
+                      protocol: ProtocolKind.vnc,
+                    ),
+                    bridge: bridge,
+                  ),
+                ),
+              );
+            },
+            child: const Text('open-session'),
+          ),
+        ),
+      ),
+    );
+
+    await tester.tap(find.text('open-session'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(find.text('连接 实验室 VNC'), findsOneWidget);
+
+    await tester.enterText(find.byKey(const Key('session-password')), 'secret');
+    await tester.enterText(find.byKey(const Key('session-pin')), 'ab' * 32);
+    await tester.tap(find.byKey(const Key('session-connect')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.pump();
+
+    expect(find.text('已连接'), findsOneWidget);
+
+    final player = bridge.openedAudioPlayers.single;
+    bridge.emitSessionEvent(1, const SessionAudioVolume(left: 1000, right: 2000));
+    bridge.emitSessionEvent(
+      1,
+      const SessionAudioPcm(
+        sampleRate: 48000,
+        channels: 2,
+        timestamp: 42,
+        pcm: [1, -2, 3, -4],
+      ),
+    );
+    bridge.emitSessionEvent(1, const SessionAudioClose());
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.pump();
+    expect(player.volumeSets.single.left, 1000);
+    expect(player.volumeSets.single.right, 2000);
+    expect(player.pcmWrites.single, [1, -2, 3, -4]);
+    expect(player.flushCount, 1);
+
+    bridge.emitSessionEvent(
+      1,
+      const SessionDisconnected('RDP TLS certificate SHA-256 mismatch: got ab'),
+    );
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.pump();
+
+    expect(find.text('连接已断开'), findsOneWidget);
+    expect(find.textContaining('SHA-256 mismatch'), findsOneWidget);
+
+    await tester.pumpWidget(MaterialApp(key: UniqueKey(), home: const SizedBox()));
+    await tester.pump();
+    expect(player.isClosed, isTrue);
+  });
+
+  testWidgets(
+      'SessionPage confirms unknown host certificate via TOFU and reconnects with pin',
+      (tester) async {
+    final bridge = MockPrFfiBridge();
+    final certDer = utf8.encode('tofu-rdp-cert-der');
+    final fingerprint = sha256.convert(certDer).toString();
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Builder(
+          builder: (context) => ElevatedButton(
+            onPressed: () {
+              Navigator.of(context).push(
+                MaterialPageRoute<void>(
+                  builder: (_) => SessionPage(
+                    device: const RemoteDevice(
+                      id: 'tofu-rdp',
+                      name: 'TOFU RDP',
+                      host: '192.168.1.50',
+                      port: 3389,
+                      protocol: ProtocolKind.rdp,
+                    ),
+                    bridge: bridge,
+                  ),
+                ),
+              );
+            },
+            child: const Text('open-tofu-session'),
+          ),
+        ),
+      ),
+    );
+
+    await tester.tap(find.text('open-tofu-session'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+    await tester.enterText(find.byKey(const Key('session-password')), 'secret');
+    await tester.tap(find.byKey(const Key('session-connect')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.pump();
+    expect(find.text('已连接'), findsOneWidget);
+    expect(bridge.createdSessionPins, hasLength(1));
+    expect(bridge.createdSessionPins.single, isEmpty);
+
+    bridge.emitSessionEvent(
+      1,
+      SessionHostCertificate(
+        certificateDer: certDer,
+        fingerprintSha256: fingerprint,
+      ),
+    );
+    bridge.emitSessionEvent(
+      1,
+      const SessionDisconnected('RDP server certificate is not trusted'),
+    );
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.pumpAndSettle();
+    expect(find.text('首次连接主机确认'), findsOneWidget);
+
+    await tester.tap(find.text('信任并连接'));
+    await tester.pumpAndSettle();
+    expect(find.text('首次连接主机确认'), findsNothing);
+    expect(find.text('已连接'), findsOneWidget);
+    expect(bridge.createdSessionPins, hasLength(2));
+    expect(bridge.createdSessionPins.last, [fingerprint]);
+    final check = await bridge.verifyHostKey(
+      host: '192.168.1.50',
+      port: 3389,
+      publicKeyDer: certDer,
+    );
+    expect(check.trusted, isTrue);
+    expect(check.fingerprintSha256, fingerprint);
+    await tester.pumpWidget(const MaterialApp(home: SizedBox()));
+  });
+
+  testWidgets(
+      'SessionPage aborts when host certificate trust is rejected',
+      (tester) async {
+    final bridge = MockPrFfiBridge();
+    final certDer = utf8.encode('rejected-tofu-cert');
+    final fingerprint = sha256.convert(certDer).toString();
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Builder(
+          builder: (context) => ElevatedButton(
+            onPressed: () {
+              Navigator.of(context).push(
+                MaterialPageRoute<void>(
+                  builder: (_) => SessionPage(
+                    device: const RemoteDevice(
+                      id: 'reject-rdp',
+                      name: 'Reject RDP',
+                      host: '192.168.1.51',
+                      port: 3389,
+                      protocol: ProtocolKind.rdp,
+                    ),
+                    bridge: bridge,
+                  ),
+                ),
+              );
+            },
+            child: const Text('open-reject-session'),
+          ),
+        ),
+      ),
+    );
+
+    await tester.tap(find.text('open-reject-session'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+    await tester.tap(find.byKey(const Key('session-connect')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.pump();
+    expect(find.text('已连接'), findsOneWidget);
+
+    bridge.emitSessionEvent(
+      1,
+      SessionHostCertificate(
+        certificateDer: certDer,
+        fingerprintSha256: fingerprint,
+      ),
+    );
+    bridge.emitSessionEvent(
+      1,
+      const SessionDisconnected('RDP server certificate is not trusted'),
+    );
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.pumpAndSettle();
+    expect(find.text('首次连接主机确认'), findsOneWidget);
+
+    await tester.tap(find.text('拒绝并断开'));
+    await tester.pumpAndSettle();
+    expect(find.text('连接已断开'), findsOneWidget);
+    expect(find.textContaining('未信任主机证书'), findsOneWidget);
+    expect(bridge.createdSessionPins, hasLength(1));
+    final check = await bridge.verifyHostKey(
+      host: '192.168.1.51',
+      port: 3389,
+      publicKeyDer: certDer,
+    );
+    expect(check.trusted, isFalse);
+    await tester.pumpWidget(const MaterialApp(home: SizedBox()));
+  });
+
+  test('MockPrFfiBridge persists device library via load/save', () async {
+    final bridge = MockPrFfiBridge();
+    expect(await bridge.loadDevices(), isNull);
+
+    const saved = RemoteDevice(
+      id: 'lab-win',
+      name: '实验室 Win11',
+      host: '192.168.1.20',
+      port: 3389,
+      protocol: ProtocolKind.rdp,
+      username: 'alice',
+      group: '实验室',
+    );
+    await bridge.saveDevices(const [saved]);
+    final restored = await bridge.loadDevices();
+    expect(restored, isNotNull);
+    expect(restored!.single.id, 'lab-win');
+    expect(restored.single.host, '192.168.1.20');
+    expect(restored.single.protocol, ProtocolKind.rdp);
+    expect(restored.single.username, 'alice');
+    expect(restored.single.group, '实验室');
+
+    await bridge.saveDevices(const []);
+    expect(await bridge.loadDevices(), isEmpty);
+  });
+
+  test('MockPrFfiBridge verifies, pins and rotates host keys via TOFU',
+      () async {
+    final bridge = MockPrFfiBridge();
+    final keyA = utf8.encode('pubkey-der-a');
+    final keyB = utf8.encode('pubkey-der-b');
+
+    final first = await bridge.verifyHostKey(
+      host: 'Mac.local',
+      port: 5900,
+      publicKeyDer: keyA,
+    );
+    expect(first.trusted, isFalse);
+    expect(first.isNewHost, isTrue);
+    expect(first.fingerprintSha256, matches(RegExp(r'^[0-9a-f]{64}$')));
+    expect(first.previousFingerprintSha256, isNull);
+
+    final pinned = await bridge.trustHostKey(
+      host: 'mac.local',
+      port: 5900,
+      publicKeyDer: keyA,
+    );
+    expect(pinned.trusted, isTrue);
+    expect(pinned.isNewHost, isTrue);
+    expect(pinned.fingerprintSha256, first.fingerprintSha256);
+
+    final matched = await bridge.verifyHostKey(
+      host: 'mac.local',
+      port: 5900,
+      publicKeyDer: keyA,
+    );
+    expect(matched.trusted, isTrue);
+    expect(matched.isNewHost, isFalse);
+
+    final mismatch = await bridge.verifyHostKey(
+      host: 'mac.local',
+      port: 5900,
+      publicKeyDer: keyB,
+    );
+    expect(mismatch.trusted, isFalse);
+    expect(mismatch.isNewHost, isFalse);
+    expect(mismatch.previousFingerprintSha256, pinned.fingerprintSha256);
+
+    final rotated = await bridge.trustHostKey(
+      host: 'mac.local',
+      port: 5900,
+      publicKeyDer: keyB,
+    );
+    expect(rotated.trusted, isTrue);
+    expect(rotated.isNewHost, isFalse);
+    expect(rotated.previousFingerprintSha256, pinned.fingerprintSha256);
+    expect(
+      (await bridge.verifyHostKey(
+        host: 'mac.local',
+        port: 5900,
+        publicKeyDer: keyB,
+      ))
+          .trusted,
+      isTrue,
+    );
+  });
+
+  test('MockPrFfiBridge exposes audio backend and enforces player lifecycle',
+      () async {
+    final bridge = MockPrFfiBridge();
+    expect(await bridge.audioBackendName(), 'mock');
+
+    final player = await bridge.openAudioPlayer();
+    final initial = await player.volume();
+    expect(initial.left, 65535);
+    expect(initial.right, 65535);
+
+    await player.setVolume(const AudioVolumeLevel(left: 32768, right: 0));
+    final updated = await player.volume();
+    expect(updated.left, 32768);
+    expect(updated.right, 0);
+
+    await expectLater(
+      player.setVolume(const AudioVolumeLevel(left: 70000, right: 0)),
+      throwsRangeError,
+    );
+    expect((await player.volume()).left, 32768);
+
+    await player.writePcm(
+      sampleRate: 48000,
+      channels: 2,
+      timestamp: 1000,
+      pcm: [0, 1, -1, 2],
+    );
+    await player.writePcm(
+      sampleRate: 0,
+      channels: 2,
+      timestamp: 0,
+      pcm: const [],
+    );
+    await expectLater(
+      player.writePcm(
+        sampleRate: 0,
+        channels: 2,
+        timestamp: 0,
+        pcm: [1, 2],
+      ),
+      throwsArgumentError,
+    );
+    await expectLater(
+      player.writePcm(
+        sampleRate: 48000,
+        channels: 2,
+        timestamp: 0,
+        pcm: [1],
+      ),
+      throwsArgumentError,
+    );
+    await expectLater(
+      player.writePcm(
+        sampleRate: 48000,
+        channels: 2,
+        timestamp: 0,
+        pcm: [40000, 0],
+      ),
+      throwsRangeError,
+    );
+
+    await player.flush();
+    expect(await player.close(), isTrue);
+    expect(await player.close(), isFalse);
+    await player.flush();
+
+    await expectLater(
+      player.writePcm(
+        sampleRate: 48000,
+        channels: 2,
+        timestamp: 0,
+        pcm: [1, 2],
+      ),
+      throwsStateError,
+    );
+
+    await player.setVolume(const AudioVolumeLevel(left: 1, right: 2));
+    expect((await player.volume()).left, 1);
+  });
+
+  test(
+      'P2P configs match Rust FFI JSON and mock tunnels expose direct/relay state',
       () async {
     final hostJson = const P2pHostConfig(
       server: '203.0.113.1:7000',
@@ -126,7 +537,8 @@ void main() {
     );
   });
 
-  testWidgets('DeviceListPage renders demo devices and filters by protocol', (tester) async {
+  testWidgets('DeviceListPage renders demo devices and filters by protocol',
+      (tester) async {
     final bridge = MockPrFfiBridge();
     await tester.pumpWidget(
       MaterialApp(home: DeviceListPage(bridge: bridge)),
@@ -142,12 +554,42 @@ void main() {
     expect(find.text('Mac mini（局域网测试机）'), findsNothing);
   });
 
-  testWidgets('P2pPage starts mock guest tunnel and exposes open-session action',
+  testWidgets('DeviceListPage restores persisted devices and persists deletion',
+      (tester) async {
+    final bridge = MockPrFfiBridge();
+    await bridge.saveDevices(const [
+      RemoteDevice(
+        id: 'saved-rdp',
+        name: '已保存的办公室 PC',
+        host: '10.0.0.8',
+        port: 3389,
+        protocol: ProtocolKind.rdp,
+        group: '办公室',
+      ),
+    ]);
+    await tester.pumpWidget(
+      MaterialApp(home: DeviceListPage(bridge: bridge)),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('已保存的办公室 PC'), findsOneWidget);
+    expect(find.text('Mac mini（局域网测试机）'), findsNothing);
+
+    await tester.tap(find.byIcon(Icons.delete_outline));
+    await tester.pumpAndSettle();
+
+    expect(find.text('已保存的办公室 PC'), findsNothing);
+    expect(await bridge.loadDevices(), isEmpty);
+  });
+
+  testWidgets(
+      'P2pPage starts mock guest tunnel and exposes open-session action',
       (tester) async {
     final bridge = MockPrFfiBridge();
     await tester.pumpWidget(MaterialApp(home: P2pPage(bridge: bridge)));
 
-    await tester.enterText(find.byKey(const Key('p2p-server')), '203.0.113.1:7000');
+    await tester.enterText(
+        find.byKey(const Key('p2p-server')), '203.0.113.1:7000');
     await tester.enterText(find.byKey(const Key('p2p-room')), 'demo');
     await tester.enterText(find.byKey(const Key('p2p-token')), 'secret-token');
 
@@ -186,7 +628,8 @@ void main() {
     expect(latest.defaultH264Only, isFalse);
   });
 
-  testWidgets('showHostTrustDialog displays mismatch warning and returns false on reject',
+  testWidgets(
+      'showHostTrustDialog displays mismatch warning and returns false on reject',
       (tester) async {
     bool? accepted;
     await tester.pumpWidget(
@@ -217,5 +660,86 @@ void main() {
     await tester.tap(find.text('拒绝并断开'));
     await tester.pumpAndSettle();
     expect(accepted, isFalse);
+  });
+
+  testWidgets('verifyAndConfirmHostTrust pins new host and rejects mismatch',
+      (tester) async {
+    final bridge = MockPrFfiBridge();
+    final keyA = utf8.encode('pubkey-der-a');
+    final keyB = utf8.encode('pubkey-der-b');
+    bool? accepted;
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Builder(
+          builder: (ctx) => Column(
+            children: [
+              ElevatedButton(
+                onPressed: () async {
+                  accepted = await verifyAndConfirmHostTrust(
+                    ctx,
+                    bridge: bridge,
+                    host: 'mac.local',
+                    port: 5900,
+                    publicKeyDer: keyA,
+                  );
+                },
+                child: const Text('trust-a'),
+              ),
+              ElevatedButton(
+                onPressed: () async {
+                  accepted = await verifyAndConfirmHostTrust(
+                    ctx,
+                    bridge: bridge,
+                    host: 'mac.local',
+                    port: 5900,
+                    publicKeyDer: keyB,
+                  );
+                },
+                child: const Text('trust-b'),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+
+    await tester.tap(find.text('trust-a'));
+    await tester.pumpAndSettle();
+    expect(find.text('首次连接主机确认'), findsOneWidget);
+    await tester.tap(find.text('信任并连接'));
+    await tester.pumpAndSettle();
+    expect(accepted, isTrue);
+    final pinned = await bridge.verifyHostKey(
+      host: 'mac.local',
+      port: 5900,
+      publicKeyDer: keyA,
+    );
+    expect(pinned.trusted, isTrue);
+
+    await tester.tap(find.text('trust-b'));
+    await tester.pumpAndSettle();
+    expect(find.text('警告：主机指纹已变更'), findsOneWidget);
+    expect(find.text(pinned.fingerprintSha256), findsOneWidget);
+    await tester.tap(find.text('拒绝并断开'));
+    await tester.pumpAndSettle();
+    expect(accepted, isFalse);
+
+    final mismatch = await bridge.verifyHostKey(
+      host: 'mac.local',
+      port: 5900,
+      publicKeyDer: keyB,
+    );
+    expect(mismatch.trusted, isFalse);
+    expect(mismatch.previousFingerprintSha256, pinned.fingerprintSha256);
+    expect(
+      (await bridge.verifyHostKey(
+        host: 'mac.local',
+        port: 5900,
+        publicKeyDer: keyA,
+      ))
+          .trusted,
+      isTrue,
+    );
   });
 }

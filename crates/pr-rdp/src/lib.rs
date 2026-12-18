@@ -173,6 +173,71 @@ pub struct RdpCertificateIdentity {
     pub name: String,
 }
 
+/// 探测得到的服务端 TLS 证书（含原始 DER，用于 TOFU 固定/展示）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RdpProbedCertificate {
+    pub certificate_der: Vec<u8>,
+    pub identity: RdpCertificateIdentity,
+}
+
+/// 仅执行 TCP + X.224 协商 + TLS 握手以获取服务端叶子证书，不发送凭据、不进行 NLA。
+pub async fn probe_rdp_server_certificate(
+    host: &str,
+    port: u16,
+    timeout: Duration,
+) -> Result<RdpProbedCertificate> {
+    tokio::time::timeout(timeout, probe_rdp_server_certificate_inner(host, port))
+        .await
+        .map_err(|_| {
+            CoreError::Protocol(format!(
+                "RDP TLS certificate probe to {host}:{port} timed out after {}s",
+                timeout.as_secs()
+            ))
+        })?
+}
+
+async fn probe_rdp_server_certificate_inner(host: &str, port: u16) -> Result<RdpProbedCertificate> {
+    let mut cfg = RdpConfig::win11_default(host, "probe");
+    cfg.port = port;
+    let mut stream = TcpStream::connect((host, port)).await?;
+    let _ = stream.set_nodelay(true);
+    exchange_connection_request(&mut stream, &cfg).await?;
+
+    let captured: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
+    let captured_cb = Arc::clone(&captured);
+    let callback: CertificateValidationCallback = Arc::new(move |leaf, _endpoint, _reason| {
+        if let Ok(mut guard) = captured_cb.lock() {
+            *guard = Some(leaf.to_vec());
+        }
+        true
+    });
+    let (tls_stream, _server_public_key) =
+        ironrdp_tls::upgrade_with_certificate_validation_callback(stream, host, callback)
+            .await
+            .map_err(|err| {
+                CoreError::Protocol(format!(
+                    "RDP TLS certificate probe to {host}:{port} failed: {err}"
+                ))
+            })?;
+    let der = tls_stream
+        .get_ref()
+        .1
+        .peer_certificates()
+        .and_then(|certs| certs.first())
+        .map(|cert| cert.as_ref().to_vec())
+        .or_else(|| captured.lock().ok().and_then(|guard| guard.clone()))
+        .ok_or_else(|| CoreError::Protocol("RDP TLS server certificate missing".into()))?;
+    let identity = RdpCertificateIdentity {
+        sha256: to_hex(&Sha256::digest(&der)),
+        sha1: to_hex(&Sha1::digest(&der)),
+        name: certificate_subject_cn(&der).unwrap_or_default(),
+    };
+    Ok(RdpProbedCertificate {
+        certificate_der: der,
+        identity,
+    })
+}
+
 /// 连接建立后的协商结果摘要（供 UI / FFI 展示）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RdpConnectionInfo {
@@ -894,7 +959,7 @@ impl RdpSession {
             Err(err) => {
                 self.clear_active();
                 self.last_end_reason = Some(RdpEndReason::Transport);
-                return Err(CoreError::Io(err));
+                return Err(CoreError::Io(err.to_string()));
             }
         };
 
@@ -1573,7 +1638,7 @@ impl RdpSession {
         }
         if !self.fastpath_input_supported {
             return Err(CoreError::Unimplemented(
-                "RDP slow-path input is not supported",
+                "RDP slow-path input is not supported".to_owned(),
             ));
         }
         let outputs = {

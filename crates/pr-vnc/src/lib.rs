@@ -502,7 +502,7 @@ async fn apply_next_rectangle_inner<R: AsyncRead + Unpin>(
         fb.resize(rect.width, rect.height);
     } else {
         return Err(CoreError::Unimplemented(
-            "unsupported VNC rectangle encoding",
+            "unsupported VNC rectangle encoding".to_owned(),
         ));
     }
     Ok(rect)
@@ -679,7 +679,7 @@ impl VncSession {
         let sec = negotiate_rfb_3_8(stream, &self.config.preferred_security).await?;
         if sec != VncSecurityType::None {
             return Err(CoreError::Unimplemented(
-                "non-None VNC security handshake pending auth driver wiring",
+                "non-None VNC security handshake pending auth driver wiring".to_owned(),
             ));
         }
         read_security_result(stream).await?;
@@ -732,7 +732,8 @@ impl VncSession {
             | VncVeNCryptSubtype::TlsVnc
             | VncVeNCryptSubtype::TlsPlain => {
                 return Err(CoreError::Unimplemented(
-                    "anonymous TLS VeNCrypt subtypes are not supported; use X.509 subtypes",
+                    "anonymous TLS VeNCrypt subtypes are not supported; use X.509 subtypes"
+                        .to_owned(),
                 ));
             }
             VncVeNCryptSubtype::X509None

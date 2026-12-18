@@ -76,7 +76,8 @@ impl VideoDecoder for D3d11Decoder {
             return Ok(None);
         }
         Err(CoreError::Unimplemented(
-            "Windows D3D11VA MediaFoundation/FFmpeg decode backend pending M2-4 integration",
+            "Windows D3D11VA MediaFoundation/FFmpeg decode backend pending M2-4 integration"
+                .to_owned(),
         ))
     }
 

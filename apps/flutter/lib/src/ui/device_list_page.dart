@@ -42,15 +42,55 @@ class _DeviceListPageState extends State<DeviceListPage> {
   bool _scanning = false;
   ClientSettings _settings = const ClientSettings();
 
+  @override
+  void initState() {
+    super.initState();
+    _restoreDevices();
+  }
+
   List<RemoteDevice> get _visibleDevices => _filter == null
       ? _devices
       : _devices.where((d) => d.protocol == _filter).toList();
+
+  Future<void> _restoreDevices() async {
+    try {
+      final saved = await widget.bridge.loadDevices();
+      if (!mounted || saved == null) return;
+      setState(() {
+        _devices
+          ..clear()
+          ..addAll(saved);
+      });
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('读取设备库失败：$e')),
+      );
+    }
+  }
+
+  Future<void> _persistDevices() async {
+    try {
+      await widget.bridge.saveDevices(List<RemoteDevice>.of(_devices));
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('保存设备库失败：$e')),
+      );
+    }
+  }
+
+  Future<void> _removeDevice(RemoteDevice device) async {
+    setState(() => _devices.remove(device));
+    await _persistDevices();
+  }
 
   Future<void> _scanLan() async {
     if (_scanning) return;
     setState(() => _scanning = true);
     try {
-      final found = await widget.bridge.discoverLanDevices(timeoutMs: _settings.lanScanTimeoutMs);
+      final found = await widget.bridge
+          .discoverLanDevices(timeoutMs: _settings.lanScanTimeoutMs);
       if (!mounted) return;
       var added = 0;
       setState(() {
@@ -64,6 +104,10 @@ class _DeviceListPageState extends State<DeviceListPage> {
           }
         }
       });
+      if (added > 0) {
+        await _persistDevices();
+      }
+      if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text('扫描完成，发现 ${found.length} 台设备（新增 $added 台）')),
       );
@@ -145,8 +189,10 @@ class _DeviceListPageState extends State<DeviceListPage> {
               onPressed: () {
                 final host = hostCtrl.text.trim();
                 if (host.isEmpty) return;
-                final port = int.tryParse(portCtrl.text.trim()) ?? protocol.defaultPort;
-                final name = nameCtrl.text.trim().isEmpty ? host : nameCtrl.text.trim();
+                final port =
+                    int.tryParse(portCtrl.text.trim()) ?? protocol.defaultPort;
+                final name =
+                    nameCtrl.text.trim().isEmpty ? host : nameCtrl.text.trim();
                 Navigator.of(ctx).pop(
                   RemoteDevice(
                     id: 'manual:${DateTime.now().microsecondsSinceEpoch}',
@@ -154,7 +200,9 @@ class _DeviceListPageState extends State<DeviceListPage> {
                     host: host,
                     port: port,
                     protocol: protocol,
-                    username: userCtrl.text.trim().isEmpty ? null : userCtrl.text.trim(),
+                    username: userCtrl.text.trim().isEmpty
+                        ? null
+                        : userCtrl.text.trim(),
                     h264Only: h264Only,
                   ),
                 );
@@ -168,6 +216,7 @@ class _DeviceListPageState extends State<DeviceListPage> {
 
     if (created != null && mounted) {
       setState(() => _devices.add(created));
+      await _persistDevices();
     }
   }
 
@@ -274,7 +323,8 @@ class _DeviceListPageState extends State<DeviceListPage> {
                       return ListTile(
                         leading: Icon(_iconFor(d.protocol)),
                         title: Text(d.name),
-                        subtitle: Text('${d.protocol.displayName} · ${d.host}:${d.port}'),
+                        subtitle: Text(
+                            '${d.protocol.displayName} · ${d.host}:${d.port}'),
                         trailing: Row(
                           mainAxisSize: MainAxisSize.min,
                           children: [
@@ -282,7 +332,7 @@ class _DeviceListPageState extends State<DeviceListPage> {
                             IconButton(
                               tooltip: '删除设备',
                               icon: const Icon(Icons.delete_outline),
-                              onPressed: () => setState(() => _devices.remove(d)),
+                              onPressed: () => _removeDevice(d),
                             ),
                           ],
                         ),

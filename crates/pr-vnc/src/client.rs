@@ -145,6 +145,11 @@ impl<S> VncClient<S> {
         &mut self.session
     }
 
+    /// 拆分为帧缓冲/解码会话与传输层，供调用方用 `tokio::io::split` 并发读写。
+    pub fn into_parts(self) -> (VncSession, VncClientTransport<S>) {
+        (self.session, self.transport)
+    }
+
     pub fn server_init(&self) -> &VncServerInit {
         self.session
             .server_init()
@@ -212,7 +217,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> VncClient<S> {
                     | VncVeNCryptSubtype::TlsVnc
                     | VncVeNCryptSubtype::TlsPlain => {
                         return Err(CoreError::Unimplemented(
-                            "anonymous TLS VeNCrypt subtypes are not supported; use X.509 subtypes",
+                            "anonymous TLS VeNCrypt subtypes are not supported; use X.509 subtypes"
+                                .to_owned(),
                         ));
                     }
                     VncVeNCryptSubtype::X509None

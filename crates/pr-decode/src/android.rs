@@ -88,7 +88,7 @@ impl VideoDecoder for MediaCodecDecoder {
             return Ok(None);
         }
         Err(CoreError::Unimplemented(
-            "Android JNI MediaCodec decode backend pending M2-5 integration",
+            "Android JNI MediaCodec decode backend pending M2-5 integration".to_owned(),
         ))
     }
 

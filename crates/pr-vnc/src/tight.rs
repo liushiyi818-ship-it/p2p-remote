@@ -374,7 +374,8 @@ pub fn decode_tight_basic_to_rgba(
         TightFilter::Gradient => {
             if !codec.is_compact_rgb() {
                 return Err(CoreError::Unimplemented(
-                    "Tight Gradient filter requires 32bpp depth-24 8-bit true-color format",
+                    "Tight Gradient filter requires 32bpp depth-24 8-bit true-color format"
+                        .to_owned(),
                 ));
             }
             let mut prev_row = vec![0u8; w * 3];
@@ -459,7 +460,7 @@ pub fn decode_tight_jpeg(jpeg: &[u8], width: u16, height: u16) -> Result<Vec<u8>
         }
         JpegPixelFormat::L16 | JpegPixelFormat::CMYK32 => {
             return Err(CoreError::Unimplemented(
-                "unsupported Tight JPEG pixel format",
+                "unsupported Tight JPEG pixel format".to_owned(),
             ));
         }
     }

@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
 
+import '../bridge/pr_ffi_api.dart';
+
 /// 主机公钥 TOFU（Trust On First Use）校验状态，与 `pr_apple::known_hosts::HostKeyStatus` 对齐。
 enum HostTrustStatus {
   /// 首次连接该主机，需用户确认信任并固定 SHA-256 指纹。
@@ -42,14 +44,16 @@ Future<bool> showHostTrustDialog(
                   : '确认信任该主机的公钥指纹？信任后将写入本地 known_hosts 记录。',
             ),
             const SizedBox(height: 12),
-            const Text('当前 SHA-256 指纹：', style: TextStyle(fontWeight: FontWeight.w600)),
+            const Text('当前 SHA-256 指纹：',
+                style: TextStyle(fontWeight: FontWeight.w600)),
             SelectableText(
               fingerprintSha256,
               style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
             ),
             if (isMismatch && previousFingerprintSha256 != null) ...[
               const SizedBox(height: 8),
-              const Text('已记录指纹：', style: TextStyle(fontWeight: FontWeight.w600)),
+              const Text('已记录指纹：',
+                  style: TextStyle(fontWeight: FontWeight.w600)),
               SelectableText(
                 previousFingerprintSha256,
                 style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
@@ -74,4 +78,39 @@ Future<bool> showHostTrustDialog(
     ),
   );
   return result ?? false;
+}
+
+/// 校验主机公钥并在首次连接或指纹变更时弹出确认；用户同意后写入 known_hosts。
+///
+/// 返回 `true` 表示已信任（原本已固定或用户明确确认并保存）。
+Future<bool> verifyAndConfirmHostTrust(
+  BuildContext context, {
+  required PrFfiBridge bridge,
+  required String host,
+  required int port,
+  required List<int> publicKeyDer,
+}) async {
+  final check = await bridge.verifyHostKey(
+    host: host,
+    port: port,
+    publicKeyDer: publicKeyDer,
+  );
+  if (check.trusted) return true;
+  if (!context.mounted) return false;
+  final accepted = await showHostTrustDialog(
+    context,
+    host: host,
+    port: port,
+    fingerprintSha256: check.fingerprintSha256,
+    previousFingerprintSha256: check.previousFingerprintSha256,
+    status:
+        check.isNewHost ? HostTrustStatus.newHost : HostTrustStatus.mismatch,
+  );
+  if (!accepted) return false;
+  final trusted = await bridge.trustHostKey(
+    host: host,
+    port: port,
+    publicKeyDer: publicKeyDer,
+  );
+  return trusted.trusted;
 }

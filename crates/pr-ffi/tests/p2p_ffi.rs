@@ -1,10 +1,9 @@
 use std::time::Duration;
 
-use pr_core::CoreError;
 use pr_ffi::{
     p2p_guest_config_from_json, p2p_host_config_from_json, p2p_tunnel_state_to_json,
-    start_p2p_guest, start_p2p_host, FfiP2pGuestConfig, FfiP2pHostConfig, FfiP2pTunnelState,
-    FfiTunnelPath, DEFAULT_FFI_PUNCH_WINDOW_MS,
+    start_p2p_guest, start_p2p_host, FfiError as CoreError, FfiP2pGuestConfig, FfiP2pHostConfig,
+    FfiP2pTunnelState, FfiTunnelPath, DEFAULT_FFI_PUNCH_WINDOW_MS,
 };
 use pr_p2p::{P2pServer, P2pServerConfig};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};

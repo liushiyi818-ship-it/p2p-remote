@@ -192,7 +192,7 @@ impl SshSession {
     pub async fn connect(&mut self) -> Result<()> {
         let _cfg = self.config.to_russh_config();
         Err(CoreError::Unimplemented(
-            "russh live interactive auth/PTY handler pending M2-3 UI wiring",
+            "russh live interactive auth/PTY handler pending M2-3 UI wiring".to_owned(),
         ))
     }
 }
