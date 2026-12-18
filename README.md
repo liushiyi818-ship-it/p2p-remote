@@ -41,7 +41,7 @@ p2p-remote/
 ## 快速验证与局域网探测
 
 ```bash
-# 静态检查与全量测试（当前 154 / 154 通过，另有 2 个需真实服务端的 #[ignore] 联调测试）
+# 静态检查与全量测试（当前 158 / 158 通过，另有 2 个需真实服务端的 #[ignore] 联调测试）
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
@@ -81,10 +81,10 @@ RDP_PASSWORD=... cargo run -p prdesk -- rdp-connect 127.0.0.1 --port 13389 -u <�
 
 ## 当前状态与下一步
 
-- **已完成**：共享 Rust 内核 M0 离线管线 + M1 能力回退/剪贴板/输入源/重连 + M2 真实协议库接入（`mdns-sd`、`ironrdp` 真实 TLS/NLA 连接 + 活跃会话图形更新/键鼠/滚轮输入转发 + EGFX 动态通道（V8 非 AVC 表面更新合成/帧确认与 `EgfxFrameComplete` 事件，并可通过 `EgfxH264DecoderFactory` 注入解码器启用 AVC420）+ CLIPRDR Unicode 文本剪贴板 + DISP 动态分辨率请求与 DeactivateAll 自动重激活 + RDPSND/AUDIO_PLAYBACK_DVC 音频协商与 PCM 解码事件（`AudioPcm`/`AudioVolume`/`AudioPitch`/`AudioClose`）、`russh` + SFTP、`pr-vnc` RFB 3.8/VeNCrypt/RSA-AES/Tight/ZRLE）+ `pr-rdp` 对照 Ferry `RDPClient` 补齐的能力（MS-RDPEI 触摸/笔输入 `enable_rdpei`/`rdpei_state`/`send_touch_event`/`send_pen_event`/`release_all_input` 取消接触、`RdpConnectionInfo::tls_server_certificate` 证书 SHA-256/SHA-1/CN 身份、`with_progress_callback` 的 `RdpConnectProgress::{Login,Session,Resizable,Logon}`、`RdpEndReason` 结束原因与 `RdpSessionEvent::LogonError`）+ `pr-media` 平台音频输出后端（Windows WASAPI 共享模式 `AUTOCONVERTPCM`、Android `AudioTrack` 手写 JNI 绑定与 `set_java_vm_from_jni_env`/`prdesk_android_bind_jni_env` 注册、音量缩放、采样率/声道切换自动重建、`FfiAudioPlayer`、`prdesk rdp-connect --play-audio`）+ `pr-ffi` 跨语言契约 + `apps/flutter` Windows/Android UI 与 `flutter_rust_bridge.yaml` 配置 + `pr-p2p` 自建 P2P（TCP/UDP 同端口信令、UDP 打洞与可靠有序数据通道、TCP 中继回退、多流隧道，已接入 `prdesk p2p-serve/p2p-host/p2p-connect` 并完成本机直连 CLI 实测）。
+- **已完成**：共享 Rust 内核 M0 离线管线 + M1 能力回退/剪贴板/输入源/重连 + M2 真实协议库接入（`mdns-sd`、`ironrdp` 真实 TLS/NLA 连接 + 活跃会话图形更新/键鼠/滚轮输入转发 + EGFX 动态通道（V8 非 AVC 表面更新合成/帧确认与 `EgfxFrameComplete` 事件，并可通过 `EgfxH264DecoderFactory` 注入解码器启用 AVC420）+ CLIPRDR Unicode 文本剪贴板 + DISP 动态分辨率请求与 DeactivateAll 自动重激活 + RDPSND/AUDIO_PLAYBACK_DVC 音频协商与 PCM 解码事件（`AudioPcm`/`AudioVolume`/`AudioPitch`/`AudioClose`）、`russh` + SFTP、`pr-vnc` RFB 3.8/VeNCrypt/RSA-AES/Tight/ZRLE）+ `pr-rdp` 对照 Ferry `RDPClient` 补齐的能力（MS-RDPEI 触摸/笔输入 `enable_rdpei`/`rdpei_state`/`send_touch_event`/`send_pen_event`/`release_all_input` 取消接触、`RdpConnectionInfo::tls_server_certificate` 证书 SHA-256/SHA-1/CN 身份、`with_progress_callback` 的 `RdpConnectProgress::{Login,Session,Resizable,Logon}`、`RdpEndReason` 结束原因与 `RdpSessionEvent::LogonError`）+ `pr-media` 平台音频输出后端（Windows WASAPI 共享模式 `AUTOCONVERTPCM`、Android `AudioTrack` 手写 JNI 绑定与 `set_java_vm_from_jni_env`/`prdesk_android_bind_jni_env` 注册、音量缩放、采样率/声道切换自动重建、`FfiAudioPlayer`、`prdesk rdp-connect --play-audio`）+ `pr-ffi` 跨语言契约 + `apps/flutter` Windows/Android UI 与 `flutter_rust_bridge.yaml` 配置 + `pr-p2p` 自建 P2P（TCP/UDP 同端口信令、UDP 打洞与可靠有序数据通道、TCP 中继回退、多流隧道，已接入 `prdesk p2p-serve/p2p-host/p2p-connect` 并完成本机直连 CLI 实测，并向 `pr-ffi` 导出 `start_p2p_host`/`start_p2p_guest`/`FfiP2pTunnel` 等客户端契约）。
 - **下一步（需真实设备/SDK 环境）**：
   1. 在局域网 Mac/Win/Linux 实机上运行 `prdesk` 探测与抓包对照（`pr-pcap` 校准线缆字节序）。
   2. 在装有 Flutter SDK 的 Windows/Android 机器执行 `flutter create --platforms=windows,android .`、`flutter test` 与 `flutter_rust_bridge_codegen generate`。
   3. 接入 Windows D3D11VA 共享纹理与 Android JNI `MediaCodec` 硬解后端。
   4. 在真实 Windows 11 RDP 会话与 Android 设备上联调 RDPSND/DVC → WASAPI/AudioTrack 音频播放（Android 需先在 embedding 中注册 `JNIEnv*`）并把 `FfiAudioPlayer` 接入 Flutter 事件循环。
-  5. 将 `pr-p2p` 经 `pr-ffi` / Flutter 接入 Windows 与 Android 客户端（当前本机缺少 Flutter/Android SDK，APK 构建待工具链就绪），并实测 NAT 后的公网打洞与中继回退。
+  5. 将 `pr-p2p` 的 `pr-ffi` 导出接入 Flutter 的 Windows 与 Android 客户端（当前本机缺少 Flutter/Android SDK，APK 构建待工具链就绪），并实测 NAT 后的公网打洞与中继回退。

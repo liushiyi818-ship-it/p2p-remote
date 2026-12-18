@@ -5,8 +5,14 @@
 //! 本模块所有 DTO 均为平台无关、可序列化的值类型，避免暴露 Rust 内部生命周期或裸指针。
 
 pub mod device_store;
+pub mod p2p;
 
 pub use device_store::{DeviceProfile, DeviceStore};
+pub use p2p::{
+    p2p_guest_config_from_json, p2p_host_config_from_json, p2p_tunnel_state_to_json,
+    start_p2p_guest, start_p2p_host, FfiP2pGuestConfig, FfiP2pHostConfig, FfiP2pTunnel,
+    FfiP2pTunnelState, FfiTunnelPath, DEFAULT_FFI_PUNCH_WINDOW_MS,
+};
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};

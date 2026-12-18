@@ -2767,6 +2767,7 @@ dependencies = [
  "pr-discovery",
  "pr-media",
  "pr-net",
+ "pr-p2p",
  "pr-rdp",
  "pr-ssh",
  "pr-vnc",
