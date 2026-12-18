@@ -1,4 +1,4 @@
-use std::net::ToSocketAddrs;
+use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -7,10 +7,12 @@ use clap::{Parser, Subcommand};
 use pr_apple::perform_handshake;
 use pr_discovery::discover_lan;
 use pr_net::connect_tcp;
+use pr_rdp::{RdpConfig, RdpSession, DEFAULT_RDP_PORT};
+use pr_vnc::{negotiate_rfb_3_8, VncConfig, DEFAULT_VNC_PORT};
 use tracing::info;
 
 #[derive(Debug, Parser)]
-#[command(name = "prdesk", about = "p2p-remote LAN 调试客户端 (M0)")]
+#[command(name = "prdesk", about = "p2p-remote LAN 调试客户端 (M0–M2)")]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
@@ -35,12 +37,39 @@ enum Commands {
         #[arg(long, default_value_t = true)]
         h264_only: bool,
     },
+    /// 探测局域网 Windows RDP 服务端 X.224 安全协商能力
+    ProbeRdp {
+        /// 主机名或 IP
+        host: String,
+        /// 登录用户名（作为 X.224 Cookie）
+        #[arg(short, long, default_value = "user")]
+        user: String,
+        /// RDP 端口
+        #[arg(short, long, default_value_t = DEFAULT_RDP_PORT)]
+        port: u16,
+    },
+    /// 探测局域网标准 VNC（RFB 3.8）服务端版本与安全类型
+    ProbeVnc {
+        /// 主机名或 IP
+        host: String,
+        /// VNC 端口
+        #[arg(short, long, default_value_t = DEFAULT_VNC_PORT)]
+        port: u16,
+    },
     /// 列出局域网发现的远程主机（mDNS: _rfb._tcp / _rdp._tcp）
     List {
         /// 扫描超时时间（秒）
         #[arg(short, long, default_value_t = 3)]
         timeout_secs: u64,
     },
+}
+
+fn resolve_addr(host: &str, port: u16) -> anyhow::Result<SocketAddr> {
+    format!("{host}:{port}")
+        .to_socket_addrs()
+        .with_context(|| format!("failed to resolve {host}:{port}"))?
+        .next()
+        .with_context(|| format!("no socket address resolved for {host}:{port}"))
 }
 
 #[tokio::main]
@@ -58,12 +87,7 @@ async fn main() -> anyhow::Result<()> {
             known_hosts,
             h264_only,
         } => {
-            let addr = format!("{host}:{port}")
-                .to_socket_addrs()
-                .with_context(|| format!("failed to resolve {host}:{port}"))?
-                .next()
-                .with_context(|| format!("no socket address resolved for {host}:{port}"))?;
-
+            let addr = resolve_addr(&host, port)?;
             info!(%host, %addr, ?user, ?known_hosts, h264_only, "connecting over LAN TCP");
             let mut stream = connect_tcp(addr).await?;
             let hs = perform_handshake(&mut stream).await?;
@@ -78,6 +102,23 @@ async fn main() -> anyhow::Result<()> {
             println!(
                 "Next step: complete live type-33 RSA1/SRP-6a exchange & record layer (M0-3/M0-5/M0-6)."
             );
+        }
+        Commands::ProbeRdp { host, user, port } => {
+            let addr = resolve_addr(&host, port)?;
+            info!(%host, %addr, %user, "probing RDP X.224 negotiation");
+            let mut stream = connect_tcp(addr).await?;
+            let cfg = RdpConfig::win11_default(&host, &user);
+            let mut session = RdpSession::new(cfg);
+            let protocol = session.negotiate_on_stream(&mut stream).await?;
+            println!("RDP Probe OK -> {host}:{port}, selected_security={protocol:?}");
+        }
+        Commands::ProbeVnc { host, port } => {
+            let addr = resolve_addr(&host, port)?;
+            info!(%host, %addr, "probing VNC RFB 3.8 handshake");
+            let mut stream = connect_tcp(addr).await?;
+            let cfg = VncConfig::lan_default(&host);
+            let sec = negotiate_rfb_3_8(&mut stream, &cfg.preferred_security).await?;
+            println!("VNC Probe OK -> {host}:{port}, selected_security={sec:?}");
         }
         Commands::List { timeout_secs } => {
             let hosts = discover_lan(Duration::from_secs(timeout_secs)).await?;
