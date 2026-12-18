@@ -601,6 +601,9 @@ async fn main() -> anyhow::Result<()> {
                                 text.chars().count()
                             );
                         }
+                        RdpSessionEvent::EgfxFrameComplete { frame_id } => {
+                            println!("RDP EGFX frame complete: {frame_id}");
+                        }
                         RdpSessionEvent::PointerDefault
                         | RdpSessionEvent::PointerHidden
                         | RdpSessionEvent::PointerPosition { .. }

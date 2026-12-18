@@ -7,8 +7,8 @@
 
 pub use ironrdp;
 use std::fmt;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use ironrdp::cliprdr::backend::CliprdrBackend;
 use ironrdp::cliprdr::pdu::{
@@ -24,7 +24,7 @@ use ironrdp::connector::{
     AudioPlaybackMode, BitmapConfig, ClientConnector, Config as ConnectorConfig, Credentials,
     DesktopSize, ServerName,
 };
-use ironrdp::core::{decode, encode_vec, WriteBuf};
+use ironrdp::core::{decode, encode_vec, MonotonicInstant, WriteBuf};
 use ironrdp::displaycontrol::client::DisplayControlClient;
 use ironrdp::dvc::DrdynvcClient;
 use ironrdp::graphics::image_processing::PixelFormat;
@@ -43,6 +43,8 @@ use ironrdp::pdu::rdp::client_info::TimezoneInfo;
 use ironrdp::pdu::x224::X224;
 use ironrdp::session::image::DecodedImage;
 use ironrdp::session::{ActiveStage, ActiveStageBuilder, ActiveStageOutput};
+use ironrdp_egfx::client::{GraphicsPipelineClient, GraphicsPipelineHandler};
+use ironrdp_egfx::decode::H264Decoder;
 use ironrdp_tls::{CertificateValidationCallback, TlsStream};
 use ironrdp_tokio::{FramedWrite, TokioFramed};
 use pr_core::{CoreError, InputEvent, Result, VideoCodec};
@@ -209,7 +211,33 @@ pub enum RdpSessionEvent {
         width: u16,
         height: u16,
     },
+    /// EGFX 逻辑帧已完成，相关图形更新已合成到帧缓冲。
+    EgfxFrameComplete {
+        frame_id: u32,
+    },
     Terminate(String),
+}
+
+/// 为 EGFX H.264/AVC420/AVC444 图形管线创建解码器的工厂（每个表面一个解码器实例）。
+pub type EgfxH264DecoderFactory = Arc<dyn Fn() -> Box<dyn H264Decoder> + Send + Sync>;
+
+#[derive(Debug, Default)]
+struct EgfxShared {
+    completed_frames: Vec<u32>,
+}
+
+struct SessionGraphicsHandler {
+    shared: Arc<Mutex<EgfxShared>>,
+}
+
+impl GraphicsPipelineHandler for SessionGraphicsHandler {
+    fn on_frame_complete(&mut self, frame_id: u32) {
+        self.shared
+            .lock()
+            .expect("egfx state poisoned")
+            .completed_frames
+            .push(frame_id);
+    }
 }
 
 #[derive(Debug)]
@@ -369,6 +397,8 @@ pub struct RdpSession {
     image: Option<DecodedImage>,
     input: InputDatabase,
     clipboard: Option<Arc<Mutex<ClipboardShared>>>,
+    egfx: Option<Arc<Mutex<EgfxShared>>>,
+    egfx_h264_decoder_factory: Option<EgfxH264DecoderFactory>,
     fastpath_input_supported: bool,
     activation_factory: Option<ConnectionActivationFactory>,
 }
@@ -396,9 +426,20 @@ impl RdpSession {
             image: None,
             input: InputDatabase::new(),
             clipboard: None,
+            egfx: None,
+            egfx_h264_decoder_factory: None,
             fastpath_input_supported: false,
             activation_factory: None,
         }
+    }
+
+    /// 注入 EGFX H.264 解码器工厂以启用 AVC420/AVC444。
+    ///
+    /// 未注入时客户端不宣告 AVC 能力集，仅走 EGFX V8 非 AVC 编解码路径。
+    #[must_use]
+    pub fn with_egfx_h264_decoder_factory(mut self, factory: EgfxH264DecoderFactory) -> Self {
+        self.egfx_h264_decoder_factory = Some(factory);
+        self
     }
 
     pub fn config(&self) -> &RdpConfig {
@@ -437,6 +478,22 @@ impl RdpSession {
         self.active_stage
             .as_ref()
             .and_then(ActiveStage::display_control_ready)
+    }
+
+    /// EGFX 图形管线动态通道是否已激活（能力协商完成）。
+    pub fn egfx_active(&self) -> Option<bool> {
+        self.active_stage
+            .as_ref()
+            .and_then(|stage| stage.get_dvc::<GraphicsPipelineClient>())
+            .map(|dvc| dvc.processor().is_active())
+    }
+
+    /// EGFX 已解码完成帧累计计数。
+    pub fn egfx_total_frames_decoded(&self) -> Option<u32> {
+        self.active_stage
+            .as_ref()
+            .and_then(|stage| stage.get_dvc::<GraphicsPipelineClient>())
+            .map(|dvc| dvc.processor().total_frames_decoded())
     }
 
     /// 读取并处理服务端下一条 PDU，返回图形/指针/会话事件。
@@ -483,6 +540,57 @@ impl RdpSession {
         };
 
         let mut events = Vec::new();
+        let terminated = self.handle_stage_outputs(outputs, &mut events).await?;
+        self.collect_egfx_events(&mut events);
+        if terminated {
+            self.clear_active();
+            return Ok(events);
+        }
+        if let Err(err) = self.flush_clipboard_outgoing().await {
+            self.clear_active();
+            return Err(err);
+        }
+        self.collect_clipboard_events(&mut events);
+        Ok(events)
+    }
+
+    /// 驱动 EGFX 异步 H.264 解码器，发送已就绪帧确认并取回新合成的图形更新。
+    ///
+    /// 解码器在 `submit` 返回 `Pending` 后，调用方应在解码完成信号到达时调用本方法；
+    /// 未连接或未启用 EGFX 时返回空事件列表。
+    pub async fn poll_egfx_decoder(&mut self) -> Result<Vec<RdpSessionEvent>> {
+        if !self.is_connected() || self.active_stage.is_none() || self.image.is_none() {
+            return Err(CoreError::Protocol("RDP session is not active".into()));
+        }
+        let outputs = {
+            let stage = self.active_stage.as_mut().expect("checked active stage");
+            let image = self.image.as_mut().expect("checked image");
+            stage.poll_graphics_pipeline(image, monotonic_now())
+        };
+        let outputs = match outputs {
+            Ok(outputs) => outputs,
+            Err(err) => {
+                self.clear_active();
+                return Err(CoreError::Protocol(format!(
+                    "RDP graphics pipeline poll failed: {err}"
+                )));
+            }
+        };
+        let mut events = Vec::new();
+        let terminated = self.handle_stage_outputs(outputs, &mut events).await?;
+        self.collect_egfx_events(&mut events);
+        if terminated {
+            self.clear_active();
+        }
+        Ok(events)
+    }
+
+    /// 将 `ActiveStage` 输出转换为会话事件并回写响应帧；返回是否已终止。
+    async fn handle_stage_outputs(
+        &mut self,
+        outputs: Vec<ActiveStageOutput>,
+        events: &mut Vec<RdpSessionEvent>,
+    ) -> Result<bool> {
         let mut terminated = false;
         for output in outputs {
             match output {
@@ -543,16 +651,20 @@ impl RdpSession {
                 _ => {}
             }
         }
-        if terminated {
-            self.clear_active();
-            return Ok(events);
+        Ok(terminated)
+    }
+
+    fn collect_egfx_events(&self, events: &mut Vec<RdpSessionEvent>) {
+        let Some(shared) = &self.egfx else {
+            return;
+        };
+        let frames: Vec<u32> = {
+            let mut state = shared.lock().expect("egfx state poisoned");
+            std::mem::take(&mut state.completed_frames)
+        };
+        for frame_id in frames {
+            events.push(RdpSessionEvent::EgfxFrameComplete { frame_id });
         }
-        if let Err(err) = self.flush_clipboard_outgoing().await {
-            self.clear_active();
-            return Err(err);
-        }
-        self.collect_clipboard_events(&mut events);
-        Ok(events)
     }
 
     /// 更新本端剪贴板文本并通知服务端（需 `RdpConfig::enable_clipboard`）。
@@ -799,6 +911,7 @@ impl RdpSession {
         self.active_stage = None;
         self.input = InputDatabase::new();
         self.clipboard = None;
+        self.egfx = None;
         self.fastpath_input_supported = false;
         self.activation_factory = None;
     }
@@ -963,10 +1076,26 @@ impl RdpSession {
 
         let mut connector =
             ClientConnector::new(self.build_connector_config(password), client_addr);
-        connector = connector.with_static_channel(
-            DrdynvcClient::new()
-                .with_dynamic_channel(DisplayControlClient::new(|_| Ok(Vec::new()))),
-        );
+        let mut drdynvc = DrdynvcClient::new()
+            .with_dynamic_channel(DisplayControlClient::new(|_| Ok(Vec::new())));
+        let mut egfx = None;
+        if self.config.enable_egfx_h264 {
+            let shared = Arc::new(Mutex::new(EgfxShared::default()));
+            let handler = SessionGraphicsHandler {
+                shared: Arc::clone(&shared),
+            };
+            let gfx = if let Some(factory) = self.egfx_h264_decoder_factory.clone() {
+                let primary = factory();
+                let surface_factory = Box::new(move || Some(factory()));
+                GraphicsPipelineClient::new(Box::new(handler), Some(primary))
+                    .with_h264_decoder_factory(surface_factory)
+            } else {
+                GraphicsPipelineClient::new(Box::new(handler), None)
+            };
+            drdynvc = drdynvc.with_dynamic_channel(gfx);
+            egfx = Some(shared);
+        }
+        connector = connector.with_static_channel(drdynvc);
         let mut clipboard = None;
         if self.config.enable_clipboard {
             let shared = Arc::new(Mutex::new(ClipboardShared::default()));
@@ -1038,6 +1167,7 @@ impl RdpSession {
         self.image = Some(image);
         self.input = InputDatabase::new();
         self.clipboard = clipboard;
+        self.egfx = egfx;
         self.fastpath_input_supported = fastpath_input_supported;
         self.activation_factory = Some(result.activation_factory);
         Ok(info)
@@ -1112,9 +1242,14 @@ impl RdpSession {
     }
 }
 
+fn monotonic_now() -> MonotonicInstant {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    let elapsed = EPOCH.get_or_init(Instant::now).elapsed();
+    MonotonicInstant::from_millis(u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
+}
+
 /// NTLM 模式下的 CredSSP 不需要访问 KDC/网络；若被请求说明配置走了 Kerberos 路径。
 struct LocalOnlyNetworkClient;
-
 impl ironrdp_tokio::NetworkClient for LocalOnlyNetworkClient {
     fn send(
         &mut self,

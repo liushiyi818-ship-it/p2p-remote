@@ -14,13 +14,20 @@ use ironrdp::cliprdr::pdu::{
     OwnedFormatDataResponse,
 };
 use ironrdp::displaycontrol::pdu::DisplayControlMonitorLayout;
+use ironrdp::dvc::encode_dvc_messages;
+use ironrdp::pdu::geometry::ExclusiveRectangle;
 use ironrdp::pdu::rdp::capability_sets::BitmapCodecs;
+use ironrdp_egfx::decode::{DecodedFrame, DecoderResult, H264Decoder};
+use ironrdp_egfx::pdu::{Avc420Region, CapabilitiesAdvertisePdu, CapabilitySet};
+use ironrdp_egfx::server::{GraphicsPipelineHandler, GraphicsPipelineServer};
 use ironrdp_server::{
     BitmapUpdate, CliprdrServerFactory, Credentials, DesktopSize, DisplayContext, DisplayUpdate,
-    KeyboardEvent, MouseButton as ServerMouseButton, MouseEvent, PixelFormat, RdpServer,
-    RdpServerDisplay, RdpServerDisplayUpdates, RdpServerHandle, RdpServerInputHandler, ServerEvent,
+    EgfxServerMessage, GfxContext, GfxDvcBridge, GfxServerFactory, GfxServerHandle, KeyboardEvent,
+    MouseButton as ServerMouseButton, MouseEvent, PixelFormat, RdpServer, RdpServerDisplay,
+    RdpServerDisplayUpdates, RdpServerHandle, RdpServerInputHandler, ServerEvent,
     ServerEventSender, ServerResult, TlsIdentityCtx,
 };
+use ironrdp_svc::ChannelFlags;
 use pr_core::{CoreError, InputEvent};
 use pr_rdp::{RdpConfig, RdpRect, RdpSession, RdpSessionEvent};
 use tokio::sync::mpsc;
@@ -290,6 +297,148 @@ impl CliprdrBackend for TestServerClipboardBackend {
     fn on_unlock(&mut self, _data_id: LockDataId) {}
 }
 
+#[derive(Default)]
+struct TestGfxState {
+    handle: Mutex<Option<GfxServerHandle>>,
+    sender: Mutex<Option<mpsc::UnboundedSender<ServerEvent>>>,
+    ready: Mutex<bool>,
+    frame_acks: Mutex<Vec<u32>>,
+}
+
+struct TestGfxHandler {
+    state: Arc<TestGfxState>,
+}
+
+impl GraphicsPipelineHandler for TestGfxHandler {
+    fn capabilities_advertise(&mut self, _pdu: &CapabilitiesAdvertisePdu) {}
+
+    fn on_ready(&mut self, _negotiated: &CapabilitySet) {
+        *self.state.ready.lock().unwrap() = true;
+    }
+
+    fn on_frame_ack(&mut self, frame_id: u32, _queue_depth: u32, _total_frames_decoded: u32) {
+        self.state.frame_acks.lock().unwrap().push(frame_id);
+    }
+}
+
+struct TestGfxFactory {
+    state: Arc<TestGfxState>,
+}
+
+impl ServerEventSender for TestGfxFactory {
+    fn set_sender(&mut self, sender: mpsc::UnboundedSender<ServerEvent>) {
+        *self.state.sender.lock().unwrap() = Some(sender);
+    }
+}
+
+impl GfxServerFactory for TestGfxFactory {
+    fn build_gfx_handler(&self, _ctx: GfxContext) -> Box<dyn GraphicsPipelineHandler> {
+        Box::new(TestGfxHandler {
+            state: Arc::clone(&self.state),
+        })
+    }
+
+    fn build_server_with_handle(
+        &self,
+        _ctx: GfxContext,
+    ) -> Option<(GfxDvcBridge, GfxServerHandle)> {
+        let server = Arc::new(Mutex::new(GraphicsPipelineServer::new(Box::new(
+            TestGfxHandler {
+                state: Arc::clone(&self.state),
+            },
+        ))));
+        *self.state.handle.lock().unwrap() = Some(Arc::clone(&server));
+        Some((GfxDvcBridge::new(Arc::clone(&server)), server))
+    }
+}
+
+fn send_gfx_frames(state: &TestGfxState) {
+    let handle = state
+        .handle
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("EGFX server handle should be registered");
+    let messages = {
+        let mut server = handle.lock().unwrap();
+        let channel_id = server.channel_id().expect("EGFX channel should have an id");
+        let dvc_messages = server.drain_output();
+        encode_dvc_messages(channel_id, dvc_messages, ChannelFlags::SHOW_PROTOCOL)
+            .expect("draining EGFX messages should encode")
+    };
+    let sender = state
+        .sender
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("server event sender should be registered");
+    sender
+        .send(ServerEvent::Egfx(EgfxServerMessage::SendMessages {
+            messages,
+        }))
+        .expect("server event channel should be open");
+}
+
+async fn wait_for_frame_ack(state: &TestGfxState, frame_id: u32) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if state.frame_acks.lock().unwrap().contains(&frame_id) {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for EGFX frame ack {frame_id}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+async fn wait_for_egfx_active(session: &mut RdpSession) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while session.egfx_active() != Some(true) {
+        let events = tokio::time::timeout_at(deadline, session.next_events())
+            .await
+            .expect("timed out waiting for EGFX graphics pipeline activation")
+            .expect("RDP next_events failed while waiting for EGFX activation");
+        for event in events {
+            if let RdpSessionEvent::Terminate(reason) = event {
+                panic!("RDP session terminated while waiting for EGFX activation: {reason}");
+            }
+        }
+    }
+}
+
+fn uncompressed_wire_pixels(offset_x: u16, offset_y: u16, width: u16, height: u16) -> Vec<u8> {
+    let mut pixels = Vec::with_capacity(usize::from(width) * usize::from(height) * 4);
+    for ly in 0..height {
+        for lx in 0..width {
+            let r = ((lx + offset_x) * 3) as u8;
+            let g = ((ly + offset_y) * 5) as u8;
+            pixels.extend_from_slice(&[200, g, r, 0xFF]);
+        }
+    }
+    pixels
+}
+
+struct FakeH264Decoder {
+    width: u32,
+    height: u32,
+    payloads: Arc<Mutex<Vec<Vec<u8>>>>,
+}
+
+impl H264Decoder for FakeH264Decoder {
+    fn decode(&mut self, data: &[u8]) -> DecoderResult<DecodedFrame> {
+        self.payloads.lock().unwrap().push(data.to_vec());
+        let mut pixels = Vec::with_capacity((self.width * self.height * 4) as usize);
+        for y in 0..self.height {
+            for x in 0..self.width {
+                pixels.extend_from_slice(&[(x & 0xFF) as u8, (y & 0xFF) as u8, 0x5A, 0xFF]);
+            }
+        }
+        Ok(DecodedFrame::new(pixels, self.width, self.height))
+    }
+}
+
 struct RunningServer {
     addr: SocketAddr,
     handle: RdpServerHandle,
@@ -321,6 +470,7 @@ async fn spawn_rdp_server_inner(
     updates_rx: Option<mpsc::UnboundedReceiver<DisplayUpdate>>,
     input_tx: Option<mpsc::UnboundedSender<RecordedInput>>,
     clipboard_factory: Option<Box<dyn CliprdrServerFactory>>,
+    gfx_factory: Option<Box<dyn GfxServerFactory>>,
 ) -> RunningServer {
     let (dir, cert_path, key_path) = temp_cert_paths();
     let identity = TlsIdentityCtx::init_from_paths(&cert_path, &key_path).unwrap();
@@ -349,6 +499,7 @@ async fn spawn_rdp_server_inner(
         })
         .with_bitmap_codecs(BitmapCodecs(Vec::new()))
         .with_cliprdr_factory(clipboard_factory)
+        .with_gfx_factory(gfx_factory)
         .build();
 
     let handle = server.handle().clone();
@@ -378,7 +529,7 @@ async fn spawn_rdp_server_inner(
 }
 
 async fn spawn_rdp_server(hybrid: bool) -> RunningServer {
-    spawn_rdp_server_inner(hybrid, None, None, None).await
+    spawn_rdp_server_inner(hybrid, None, None, None, None).await
 }
 
 async fn spawn_active_rdp_server(
@@ -390,8 +541,17 @@ async fn spawn_active_rdp_server(
 ) {
     let (updates_tx, updates_rx) = mpsc::unbounded_channel();
     let (input_tx, input_rx) = mpsc::unbounded_channel();
-    let server = spawn_rdp_server_inner(hybrid, Some(updates_rx), Some(input_tx), None).await;
+    let server = spawn_rdp_server_inner(hybrid, Some(updates_rx), Some(input_tx), None, None).await;
     (server, updates_tx, input_rx)
+}
+
+async fn spawn_egfx_rdp_server() -> (RunningServer, Arc<TestGfxState>) {
+    let state = Arc::new(TestGfxState::default());
+    let factory = TestGfxFactory {
+        state: Arc::clone(&state),
+    };
+    let server = spawn_rdp_server_inner(false, None, None, None, Some(Box::new(factory))).await;
+    (server, state)
 }
 
 fn default_config(addr: SocketAddr) -> RdpConfig {
@@ -811,7 +971,7 @@ async fn active_session_exchanges_unicode_clipboard_text() {
             notice_tx,
             sender: None,
         };
-        let server = spawn_rdp_server_inner(false, None, None, Some(Box::new(factory))).await;
+        let server = spawn_rdp_server_inner(false, None, None, Some(Box::new(factory)), None).await;
         let mut cfg = default_config(server.addr);
         cfg.enable_nla = false;
         cfg.enable_clipboard = true;
@@ -1059,6 +1219,296 @@ async fn active_session_reactivates_on_server_display_resize() {
             other => panic!("expected pointer move after reactivation, got {other:?}"),
         }
 
+        server.stop();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn active_session_composites_egfx_uncompressed_surface_updates() {
+    run_local(async {
+        let (server, gfx_state) = spawn_egfx_rdp_server().await;
+        let mut cfg = default_config(server.addr);
+        cfg.enable_nla = false;
+        let mut session = RdpSession::new(cfg);
+        session
+            .connect_with_timeout(PASSWORD, Duration::from_secs(15))
+            .await
+            .expect("pinned TLS EGFX session should connect");
+
+        wait_for_egfx_active(&mut session).await;
+        assert_eq!(session.egfx_active(), Some(true));
+        assert_eq!(session.egfx_total_frames_decoded(), Some(0));
+
+        let (surface_id, first_frame) = {
+            let handle = gfx_state
+                .handle
+                .lock()
+                .unwrap()
+                .clone()
+                .expect("EGFX server handle should exist");
+            let mut gfx = handle.lock().unwrap();
+            assert!(gfx.is_ready(), "EGFX server should be ready");
+            let surface_id = gfx
+                .create_surface(1280, 720)
+                .expect("surface should be created");
+            assert!(gfx.map_surface_to_output(surface_id, 0, 0));
+            let frame_id = gfx
+                .try_send_uncompressed_region(
+                    surface_id,
+                    &uncompressed_wire_pixels(0, 0, 32, 24),
+                    ExclusiveRectangle {
+                        left: 16,
+                        top: 16,
+                        right: 48,
+                        bottom: 40,
+                    },
+                    123,
+                )
+                .expect("uncompressed EGFX frame should be accepted");
+            (surface_id, frame_id)
+        };
+        send_gfx_frames(&gfx_state);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let mut graphics_region = None;
+        let mut completed_frame = None;
+        while graphics_region.is_none() || completed_frame.is_none() {
+            let events = tokio::time::timeout_at(deadline, session.next_events())
+                .await
+                .expect("timed out waiting for EGFX frame completion")
+                .expect("RDP next_events failed during EGFX frame");
+            for event in events {
+                match event {
+                    RdpSessionEvent::GraphicsUpdate { region } => graphics_region = Some(region),
+                    RdpSessionEvent::EgfxFrameComplete { frame_id } => {
+                        completed_frame = Some(frame_id);
+                    }
+                    RdpSessionEvent::Terminate(reason) => {
+                        panic!("RDP session terminated during EGFX frame: {reason}")
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let first_region = graphics_region.expect("first graphics update should be emitted");
+        assert_eq!(
+            (
+                first_region.left,
+                first_region.top,
+                first_region.right,
+                first_region.bottom
+            ),
+            (0, 0, 1279, 719),
+            "ResetGraphics before the first EGFX frame widens the update to the full desktop"
+        );
+        assert_eq!(completed_frame, Some(first_frame));
+        assert_eq!(session.egfx_total_frames_decoded(), Some(1));
+        let fb = session.framebuffer().expect("framebuffer should exist");
+        let stride = 1280usize * 4;
+        for ly in 0..24usize {
+            for lx in 0..32usize {
+                let dst = (16 + ly) * stride + (16 + lx) * 4;
+                let expected = [(lx * 3) as u8, (ly * 5) as u8, 200, 0xFF];
+                assert_eq!(
+                    &fb[dst..dst + 4],
+                    &expected,
+                    "EGFX uncompressed pixel ({lx}, {ly}) mismatch"
+                );
+            }
+        }
+        assert_eq!(
+            &fb[0..4],
+            &[0, 0, 0, 0],
+            "pixels outside the EGFX region should stay untouched"
+        );
+        wait_for_frame_ack(&gfx_state, first_frame).await;
+
+        let second_frame = {
+            let handle = gfx_state
+                .handle
+                .lock()
+                .unwrap()
+                .clone()
+                .expect("EGFX server handle should exist");
+            let mut gfx = handle.lock().unwrap();
+            gfx.try_send_uncompressed_region(
+                surface_id,
+                &uncompressed_wire_pixels(7, 11, 20, 10),
+                ExclusiveRectangle {
+                    left: 100,
+                    top: 100,
+                    right: 120,
+                    bottom: 110,
+                },
+                124,
+            )
+            .expect("second uncompressed EGFX frame should be accepted")
+        };
+        send_gfx_frames(&gfx_state);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let mut graphics_region = None;
+        let mut completed_frame = None;
+        while graphics_region.is_none() || completed_frame.is_none() {
+            let events = tokio::time::timeout_at(deadline, session.next_events())
+                .await
+                .expect("timed out waiting for second EGFX frame completion")
+                .expect("RDP next_events failed during second EGFX frame");
+            for event in events {
+                match event {
+                    RdpSessionEvent::GraphicsUpdate { region } => graphics_region = Some(region),
+                    RdpSessionEvent::EgfxFrameComplete { frame_id } => {
+                        completed_frame = Some(frame_id);
+                    }
+                    RdpSessionEvent::Terminate(reason) => {
+                        panic!("RDP session terminated during second EGFX frame: {reason}")
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let region = graphics_region.expect("second graphics update should be emitted");
+        assert_eq!(
+            (region.left, region.top, region.right, region.bottom),
+            (100, 100, 119, 109)
+        );
+        assert_eq!(completed_frame, Some(second_frame));
+        assert_eq!(session.egfx_total_frames_decoded(), Some(2));
+
+        let fb = session.framebuffer().expect("framebuffer should exist");
+        for ly in 0..10usize {
+            for lx in 0..20usize {
+                let dst = (100 + ly) * stride + (100 + lx) * 4;
+                let expected = [((lx + 7) * 3) as u8, ((ly + 11) * 5) as u8, 200, 0xFF];
+                assert_eq!(
+                    &fb[dst..dst + 4],
+                    &expected,
+                    "second EGFX uncompressed pixel ({lx}, {ly}) mismatch"
+                );
+            }
+        }
+        let first_pixel = 16 * stride + 16 * 4;
+        assert_eq!(
+            &fb[first_pixel..first_pixel + 4],
+            &[0, 0, 200, 0xFF],
+            "first region should remain intact after the second frame"
+        );
+        wait_for_frame_ack(&gfx_state, second_frame).await;
+        server.stop();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn active_session_decodes_egfx_avc420_via_injected_h264_decoder() {
+    run_local(async {
+        let (server, gfx_state) = spawn_egfx_rdp_server().await;
+        let mut cfg = default_config(server.addr);
+        cfg.enable_nla = false;
+        let payloads = Arc::new(Mutex::new(Vec::new()));
+        let factory_payloads = Arc::clone(&payloads);
+        let mut session =
+            RdpSession::new(cfg).with_egfx_h264_decoder_factory(Arc::new(move || {
+                Box::new(FakeH264Decoder {
+                    width: 1280,
+                    height: 720,
+                    payloads: Arc::clone(&factory_payloads),
+                }) as Box<dyn H264Decoder>
+            }));
+        session
+            .connect_with_timeout(PASSWORD, Duration::from_secs(15))
+            .await
+            .expect("pinned TLS EGFX AVC420 session should connect");
+
+        wait_for_egfx_active(&mut session).await;
+        assert_eq!(session.egfx_active(), Some(true));
+
+        let payload = b"opaque-h264-payload";
+        let (frame_id, surface_id) = {
+            let handle = gfx_state
+                .handle
+                .lock()
+                .unwrap()
+                .clone()
+                .expect("EGFX server handle should exist");
+            let mut gfx = handle.lock().unwrap();
+            assert!(gfx.is_ready(), "EGFX server should be ready");
+            assert!(
+                gfx.supports_avc420(),
+                "server should negotiate AVC420 when the client provides a decoder"
+            );
+            let surface_id = gfx
+                .create_surface(1280, 720)
+                .expect("surface should be created");
+            assert!(gfx.map_surface_to_output(surface_id, 0, 0));
+            let frame_id = gfx
+                .try_send_avc420_frame(
+                    surface_id,
+                    payload,
+                    &[Avc420Region::full_frame(1280, 720, 22)],
+                    456,
+                )
+                .expect("AVC420 frame should be accepted");
+            (frame_id, surface_id)
+        };
+        send_gfx_frames(&gfx_state);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let mut graphics_region = None;
+        let mut completed_frame = None;
+        while graphics_region.is_none() || completed_frame.is_none() {
+            let events = tokio::time::timeout_at(deadline, session.next_events())
+                .await
+                .expect("timed out waiting for AVC420 frame completion")
+                .expect("RDP next_events failed during AVC420 frame");
+            for event in events {
+                match event {
+                    RdpSessionEvent::GraphicsUpdate { region } => graphics_region = Some(region),
+                    RdpSessionEvent::EgfxFrameComplete { frame_id } => {
+                        completed_frame = Some(frame_id);
+                    }
+                    RdpSessionEvent::Terminate(reason) => {
+                        panic!("RDP session terminated during AVC420 frame: {reason}")
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let region = graphics_region.expect("graphics update should be emitted");
+        assert_eq!(
+            (region.left, region.top, region.right, region.bottom),
+            (0, 0, 1279, 719)
+        );
+        assert_eq!(completed_frame, Some(frame_id));
+        assert_eq!(session.egfx_total_frames_decoded(), Some(1));
+        assert_eq!(
+            payloads.lock().unwrap().as_slice(),
+            &[payload.to_vec()],
+            "fake decoder should receive the AVC420 payload from the server"
+        );
+
+        let fb = session.framebuffer().expect("framebuffer should exist");
+        let stride = 1280usize * 4;
+        for &(x, y) in &[(0usize, 0usize), (100, 50), (1279, 719)] {
+            let dst = y * stride + x * 4;
+            let expected = [(x & 0xFF) as u8, (y & 0xFF) as u8, 0x5A, 0xFF];
+            assert_eq!(
+                &fb[dst..dst + 4],
+                &expected,
+                "AVC420 decoded pixel ({x}, {y}) mismatch"
+            );
+        }
+        wait_for_frame_ack(&gfx_state, frame_id).await;
+        let polls = session
+            .poll_egfx_decoder()
+            .await
+            .expect("polling the synchronous EGFX decoder should succeed");
+        assert!(
+            polls.is_empty(),
+            "synchronous decoder should leave no pending output"
+        );
+        let _ = surface_id;
         server.stop();
     })
     .await;
