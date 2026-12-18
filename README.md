@@ -21,14 +21,14 @@ p2p-remote/
 │  ├─ pr-apple/       # RFB 003.889：认证(RFC 5054 4096-bit SRP)、TOFU、记录层、虚拟显示器、输入、剪贴板、重连
 │  ├─ pr-media/       # SRTP/SRTCP、H.264/HEVC DONL 重组、RTCP 反馈、音频/AV 同步抽象
 │  ├─ pr-vnc/         # RFB 3.8：握手、常用消息编解码、RGBA32 帧缓冲(Raw/CopyRect/DesktopSize)、Tight 辅助与密钥规整
-│  ├─ pr-rdp/         # IronRDP 0.18：真实 TPKT/X.224 ConnectionRequest/Confirm 协商编码与解码
+│  ├─ pr-rdp/         # IronRDP 0.18：X.224 协商 + 真实 TLS（指纹固定/严格校验）/NLA 连接与能力交换
 │  ├─ pr-ssh/         # russh 0.66（ring 后端）：配置、PTY、隧道管理、RFC 4253 banner 读取
 │  ├─ pr-decode/      # 解码 trait、统一编码回退协商（H.264 4:2:0 / payload 123）、Windows/Android 骨架
 │  ├─ pr-net/         # 网络抽象：直连 TCP（含超时）/ UDP 保活；M4 接 tsnet
 │  ├─ pr-discovery/   # mDNS/Bonjour（mdns-sd 0.23：_rfb._tcp、_rdp._tcp）
 │  └─ pr-ffi/         # FFI 出口（flutter_rust_bridge 配置就绪，含局域网发现/会话/TOFU/输入分发 DTO）
 ├─ apps/
-│  ├─ cli/            # prdesk 命令行（list / connect / probe-rdp / probe-vnc / probe-ssh）
+│  ├─ cli/            # prdesk 命令行（list / connect / probe-* / rdp-connect / vnc-connect / ssh-connect / sftp-ls）
 │  ├─ flutter/        # Windows / Android 客户端（设备库、会话页、SSH 终端页、设置页、TOFU 弹窗、Widget 测试）
 │  └─ apple/          # macOS / iOS 客户端占位（由 Apple 团队维护）
 ├─ go/tailnet/        # M4：tsnet 包装
@@ -40,7 +40,7 @@ p2p-remote/
 ## 快速验证与局域网探测
 
 ```bash
-# 静态检查与全量测试（当前 60 / 60 通过）
+# 静态检查与全量测试（当前 113 / 113 通过）
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
@@ -49,13 +49,14 @@ cargo test --workspace
 cargo run -p prdesk -- list
 cargo run -p prdesk -- connect <Mac-IP> -u <用户名> --h264-only
 cargo run -p prdesk -- probe-rdp <Windows-IP> -u <用户名>
+RDP_PASSWORD=... cargo run -p prdesk -- rdp-connect <Windows-IP> -u <用户名> [--tls-cert-sha256 <64hex>]
 cargo run -p prdesk -- probe-vnc <VNC-IP>
 cargo run -p prdesk -- probe-ssh <SSH-IP>
 ```
 
 ## 当前状态与下一步
 
-- **已完成**：共享 Rust 内核 M0 离线管线 + M1 能力回退/剪贴板/输入源/重连 + M2 真实协议库接入（`mdns-sd`、`ironrdp`、`russh`、`pr-vnc` RFB 3.8 帧缓冲与 Tight 辅助）+ `pr-ffi` 跨语言契约 + `apps/flutter` Windows/Android UI 与 `flutter_rust_bridge.yaml` 配置。
+- **已完成**：共享 Rust 内核 M0 离线管线 + M1 能力回退/剪贴板/输入源/重连 + M2 真实协议库接入（`mdns-sd`、`ironrdp` 真实 TLS/NLA 连接、`russh` + SFTP、`pr-vnc` RFB 3.8/VeNCrypt/RSA-AES/Tight/ZRLE）+ `pr-ffi` 跨语言契约 + `apps/flutter` Windows/Android UI 与 `flutter_rust_bridge.yaml` 配置。
 - **下一步（需真实设备/SDK 环境）**：
   1. 在局域网 Mac/Win/Linux 实机上运行 `prdesk` 探测与抓包对照（`pr-pcap` 校准线缆字节序）。
   2. 在装有 Flutter SDK 的 Windows/Android 机器执行 `flutter create --platforms=windows,android .`、`flutter test` 与 `flutter_rust_bridge_codegen generate`。

@@ -9,4 +9,11 @@ rust-version.workspace = true
 pr-core.workspace = true
 tokio.workspace = true
 serde.workspace = true
-ironrdp = { version = "0.18", default-features = false, features = ["core", "pdu"] }
+sha2.workspace = true
+ironrdp = { version = "0.18", default-features = false, features = ["core", "pdu", "connector"] }
+ironrdp-tls = { version = "0.3", default-features = false, features = ["rustls-ring"] }
+ironrdp-tokio = { version = "0.13", default-features = false }
+
+[dev-dependencies]
+async-trait = "0.1"
+ironrdp-server = { version = "0.14", default-features = false, features = ["helper", "rustls-ring"] }

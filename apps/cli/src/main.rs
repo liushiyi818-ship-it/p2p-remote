@@ -54,6 +54,32 @@ enum Commands {
         #[arg(short, long, default_value_t = DEFAULT_RDP_PORT)]
         port: u16,
     },
+    /// 连接 Windows RDP 服务端并完成 TLS / NLA 认证（真实服务端联调）
+    RdpConnect {
+        /// 主机名或 IP
+        host: String,
+        /// 登录用户名
+        #[arg(short, long)]
+        user: String,
+        /// RDP 端口
+        #[arg(short, long, default_value_t = DEFAULT_RDP_PORT)]
+        port: u16,
+        /// Windows 域（可选）
+        #[arg(short, long)]
+        domain: Option<String>,
+        /// 从该环境变量读取密码（不落盘、不出现在命令行历史）
+        #[arg(long, default_value = "RDP_PASSWORD")]
+        password_env: String,
+        /// TLS 服务器证书 SHA-256 固定指纹（64 位十六进制，可逗号分隔）
+        #[arg(long = "tls-cert-sha256", value_delimiter = ',')]
+        tls_cert_sha256: Vec<String>,
+        /// 仅使用 TLS 安全层（禁用 NLA / CredSSP）
+        #[arg(long)]
+        no_nla: bool,
+        /// 连接/认证总超时（秒）
+        #[arg(long, default_value_t = 15)]
+        timeout_secs: u64,
+    },
     /// 探测局域网标准 VNC（RFB 3.8）服务端版本与安全类型
     ProbeVnc {
         /// 主机名或 IP
@@ -453,6 +479,52 @@ async fn main() -> anyhow::Result<()> {
             let mut session = RdpSession::new(cfg);
             let protocol = session.negotiate_on_stream(&mut stream).await?;
             println!("RDP Probe OK -> {host}:{port}, selected_security={protocol:?}");
+        }
+        Commands::RdpConnect {
+            host,
+            user,
+            port,
+            domain,
+            password_env,
+            tls_cert_sha256,
+            no_nla,
+            timeout_secs,
+        } => {
+            let password = std::env::var(&password_env)
+                .with_context(|| format!("failed to read RDP password env {password_env}"))?;
+            let pins = parse_sha256_values(&tls_cert_sha256, "--tls-cert-sha256")?;
+            let mut cfg = RdpConfig::win11_default(&host, &user);
+            cfg.port = port;
+            cfg.domain = domain;
+            cfg.enable_nla = !no_nla;
+            cfg.tls_cert_sha256_pins = pins.iter().map(|pin| format_hex(pin)).collect();
+            info!(
+                %host,
+                %port,
+                %user,
+                nla = cfg.enable_nla,
+                "connecting RDP server"
+            );
+            let timeout = Duration::from_secs(timeout_secs.max(1));
+            let mut session = RdpSession::new(cfg);
+            let info = session
+                .connect_with_timeout(&password, timeout)
+                .await
+                .with_context(|| {
+                    format!(
+                        "RDP connect/auth failed for {host}:{port} (set {password_env}; first run prints certificate SHA-256 for pinning)"
+                    )
+                })?;
+            println!(
+                "RDP Connect OK -> {host}:{port}, protocol={:?}, desktop={}x{}, io_channel={}, user_channel={}, kerberos={}",
+                info.selected_protocol,
+                info.desktop_width,
+                info.desktop_height,
+                info.io_channel_id,
+                info.user_channel_id,
+                info.kerberos_authenticated
+            );
+            println!("RDP TLS cert SHA-256: {}", info.tls_server_cert_sha256);
         }
         Commands::ProbeVnc { host, port } => {
             let addr = resolve_addr(&host, port)?;
