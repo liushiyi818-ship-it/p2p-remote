@@ -1,5 +1,12 @@
 //! SSH 终端 + SFTP + 隧道转发（M2-3，基于 `russh` 0.66 / Apache-2.0）。
 
+pub mod client;
+
+pub use client::{
+    LocalForward, SshAuth, SshClient, SshClientHandler, SshCommandOutput, SshHandlerError,
+    SshServerKey, SshShell, SshShellEvent,
+};
+
 use pr_core::{CoreError, Result};
 pub use russh;
 use russh::client::Config as RusshClientConfig;

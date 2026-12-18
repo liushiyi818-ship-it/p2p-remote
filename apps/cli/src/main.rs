@@ -10,7 +10,7 @@ use pr_discovery::discover_lan;
 use pr_ffi::{DeviceProfile, DeviceStore};
 use pr_net::connect_tcp_with_timeout;
 use pr_rdp::{RdpConfig, RdpSession, DEFAULT_RDP_PORT};
-use pr_ssh::{read_ssh_banner, DEFAULT_SSH_PORT};
+use pr_ssh::{read_ssh_banner, SshAuth, SshClient, SshConfig, TunnelSpec, DEFAULT_SSH_PORT};
 use pr_vnc::{
     negotiate_rfb_3_8, Framebuffer, RsaAesServerKey, VncAuthConfig, VncConfig, VncCredentials,
     VncEncoding, VncEvent, VncSecurityType, VncTcpClient, VncTlsConfig, DEFAULT_VNC_PORT,
@@ -101,6 +101,38 @@ enum Commands {
         /// SSH 端口
         #[arg(short, long, default_value_t = DEFAULT_SSH_PORT)]
         port: u16,
+    },
+    /// 连接 SSH 服务端并完成认证/远程命令/本地端口转发（真实服务端联调）
+    SshConnect {
+        /// 主机名或 IP
+        host: String,
+        /// 登录用户名
+        #[arg(short, long)]
+        user: String,
+        /// SSH 端口
+        #[arg(short, long, default_value_t = DEFAULT_SSH_PORT)]
+        port: u16,
+        /// 私钥文件路径（提供时使用公钥认证，否则读取密码环境变量）
+        #[arg(long)]
+        key_file: Option<PathBuf>,
+        /// 从该环境变量读取密码（不落盘、不出现在命令行历史）
+        #[arg(long, default_value = "SSH_PASSWORD")]
+        password_env: String,
+        /// 从该环境变量读取私钥口令（可选）
+        #[arg(long)]
+        key_passphrase_env: Option<String>,
+        /// SSH 主机公钥 SHA-256 固定指纹（64 位十六进制，可逗号分隔）
+        #[arg(long = "host-key-sha256", value_delimiter = ',')]
+        host_key_sha256: Vec<String>,
+        /// 连接后执行的远程命令（例如 "uname -a"）
+        #[arg(long)]
+        command: Option<String>,
+        /// 本地转发规则 LOCAL_BIND=REMOTE_HOST:REMOTE_PORT（可重复）
+        #[arg(long = "forward", value_delimiter = ',')]
+        forward: Vec<String>,
+        /// 连接/认证超时（秒）
+        #[arg(long, default_value_t = 10)]
+        timeout_secs: u64,
     },
     /// 管理本地持久化设备库（JSON，零明文凭据）
     Devices {
@@ -236,6 +268,30 @@ fn parse_sha256_values(values: &[String], label: &str) -> anyhow::Result<Vec<[u8
 
 fn format_hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn parse_forward_spec(spec: &str) -> anyhow::Result<TunnelSpec> {
+    let (local_bind, remote) = spec.split_once('=').with_context(|| {
+        format!("invalid --forward '{spec}', expected LOCAL_BIND=REMOTE_HOST:REMOTE_PORT")
+    })?;
+    let local_bind = local_bind.trim();
+    let (remote_host, remote_port) = remote.trim().rsplit_once(':').with_context(|| {
+        format!("invalid --forward remote '{remote}', expected REMOTE_HOST:REMOTE_PORT")
+    })?;
+    if local_bind.is_empty() || remote_host.is_empty() {
+        anyhow::bail!("invalid --forward '{spec}', local bind and remote host must be non-empty");
+    }
+    let remote_port: u16 = remote_port
+        .parse()
+        .with_context(|| format!("invalid --forward remote port '{remote_port}'"))?;
+    if remote_port == 0 {
+        anyhow::bail!("invalid --forward '{spec}', remote port must be non-zero");
+    }
+    Ok(TunnelSpec {
+        local_bind: local_bind.to_string(),
+        remote_host: remote_host.to_string(),
+        remote_port,
+    })
 }
 
 fn save_ppm(path: &Path, fb: &Framebuffer) -> anyhow::Result<()> {
@@ -426,6 +482,106 @@ async fn main() -> anyhow::Result<()> {
             let mut stream = connect_tcp_with_timeout(addr, Duration::from_secs(5)).await?;
             let banner = read_ssh_banner(&mut stream).await?;
             println!("SSH Probe OK -> {host}:{port}, banner={banner}");
+        }
+        Commands::SshConnect {
+            host,
+            user,
+            port,
+            key_file,
+            password_env,
+            key_passphrase_env,
+            host_key_sha256,
+            command,
+            forward,
+            timeout_secs,
+        } => {
+            let addr = resolve_addr(&host, port)?;
+            let auth = match key_file {
+                Some(path) => {
+                    let passphrase = match key_passphrase_env {
+                        Some(env_name) => Some(std::env::var(&env_name).with_context(|| {
+                            format!("failed to read key passphrase env {env_name}")
+                        })?),
+                        None => None,
+                    };
+                    match passphrase {
+                        Some(passphrase) => {
+                            SshAuth::public_key_file_with_passphrase(path, passphrase)
+                        }
+                        None => SshAuth::public_key_file(path),
+                    }
+                }
+                None => {
+                    let password = std::env::var(&password_env).with_context(|| {
+                        format!("set {password_env} to the SSH password (or pass --key-file)")
+                    })?;
+                    SshAuth::password(password)
+                }
+            };
+            let pins = parse_sha256_values(&host_key_sha256, "--host-key-sha256")?;
+            let verify_host_key = move |key: &pr_ssh::SshServerKey| {
+                let fingerprint = key.fingerprint_sha256_hex();
+                if pins.is_empty() {
+                    return Err(CoreError::Auth(format!(
+                        "SSH host key {} ({}, OpenSSH {}); verify and retry with --host-key-sha256 {fingerprint}",
+                        fingerprint,
+                        key.algorithm(),
+                        key.openssh_fingerprint()
+                    )));
+                }
+                if pins.contains(&key.fingerprint_sha256()) {
+                    Ok(())
+                } else {
+                    Err(CoreError::Auth(format!(
+                        "SSH host key fingerprint mismatch: {fingerprint}"
+                    )))
+                }
+            };
+            let mut config = SshConfig::default_terminal(&host, &user);
+            config.port = port;
+            let timeout = Duration::from_secs(timeout_secs.max(1));
+            info!(%host, %addr, %user, "connecting SSH server");
+            let client =
+                SshClient::connect_with_timeout(addr, config, auth, verify_host_key, timeout)
+                    .await
+                    .with_context(|| format!("SSH connect/auth failed for {host}:{port}"))?;
+            let key = client.server_key();
+            println!(
+                "SSH Connect OK -> {host}:{port}, host_key={}, OpenSSH={}, SHA256={}",
+                key.algorithm(),
+                key.openssh_fingerprint(),
+                key.fingerprint_sha256_hex()
+            );
+            if let Some(command) = command {
+                let output = client.run_command(&command).await?;
+                print!("{}", String::from_utf8_lossy(&output.stdout));
+                eprint!("{}", String::from_utf8_lossy(&output.stderr));
+                println!("exit_status={:?}", output.exit_status);
+                if output.exit_status != Some(0) {
+                    client.disconnect().await?;
+                    anyhow::bail!("SSH command exited with status {:?}", output.exit_status);
+                }
+            }
+            if !forward.is_empty() {
+                let mut tunnels = Vec::new();
+                for spec in &forward {
+                    let tunnel = parse_forward_spec(spec)?;
+                    let server = client.serve_local_forward(&tunnel).await?;
+                    println!(
+                        "SSH forward ready -> {} => {}:{}",
+                        server.local_addr(),
+                        tunnel.remote_host,
+                        tunnel.remote_port
+                    );
+                    tunnels.push(server);
+                }
+                println!("Press Ctrl+C to close SSH forwarding tunnels.");
+                tokio::signal::ctrl_c().await?;
+                for server in tunnels {
+                    server.close().await;
+                }
+            }
+            client.disconnect().await?;
         }
         Commands::Devices { action } => match action {
             DeviceAction::List { file } => {

@@ -1539,8 +1539,10 @@ name = "pr-ssh"
 version = "0.1.0"
 dependencies = [
  "pr-core",
+ "rand 0.10.5",
  "russh",
  "serde",
+ "sha2 0.10.9",
  "tokio",
 ]
 
