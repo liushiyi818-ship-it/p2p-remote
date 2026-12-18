@@ -10,6 +10,10 @@ use pr_discovery::discover_lan;
 use pr_ffi::{DeviceProfile, DeviceStore};
 use pr_media::{open_default_sink, platform_audio_backend, AudioFrame, AudioSink, AudioVolume};
 use pr_net::connect_tcp_with_timeout;
+use pr_p2p::{
+    connect_guest, connect_host, run_guest_tunnel, run_host_tunnel, GuestConfig, HostConfig,
+    P2pServer, P2pServerConfig,
+};
 use pr_rdp::{RdpConfig, RdpSession, RdpSessionEvent, DEFAULT_RDP_PORT};
 use pr_ssh::{read_ssh_banner, SshAuth, SshClient, SshConfig, TunnelSpec, DEFAULT_SSH_PORT};
 use pr_vnc::{
@@ -199,6 +203,57 @@ enum Commands {
         #[arg(long, default_value_t = 10)]
         timeout_secs: u64,
     },
+    /// 启动自建 P2P 信令 + 中继服务端（TCP 与 UDP 监听同一端口）
+    P2pServe {
+        /// 监听地址（TCP 与 UDP 绑定同一端口）
+        #[arg(long, default_value = "0.0.0.0:7000")]
+        listen: SocketAddr,
+        /// 等待双方打洞结果的最长时间（毫秒），超时自动回退中继
+        #[arg(long, default_value_t = 2500)]
+        punch_timeout_ms: u64,
+    },
+    /// 注册 P2P 房间，把主机本地 TCP 服务（如 RDP 127.0.0.1:3389）暴露给访客
+    P2pHost {
+        /// P2P 服务端地址 host:port（TCP/UDP 同端口）
+        #[arg(long)]
+        server: String,
+        /// 房间号
+        #[arg(long)]
+        room: String,
+        /// 从该环境变量读取房间令牌（不落盘、不出现在命令行历史）
+        #[arg(long, default_value = "P2P_TOKEN")]
+        token_env: String,
+        /// 主机侧要暴露的本地 TCP 服务（如 127.0.0.1:3389）
+        #[arg(long)]
+        target: String,
+        /// UDP 打洞窗口（毫秒）
+        #[arg(long, default_value_t = 1500)]
+        punch_window_ms: u64,
+        /// 跳过 UDP 打洞直接走中继
+        #[arg(long)]
+        force_relay: bool,
+    },
+    /// 加入 P2P 房间并在本地监听端口，把连接转发到主机目标服务
+    P2pConnect {
+        /// P2P 服务端地址 host:port（TCP/UDP 同端口）
+        #[arg(long)]
+        server: String,
+        /// 房间号
+        #[arg(long)]
+        room: String,
+        /// 从该环境变量读取房间令牌（不落盘、不出现在命令行历史）
+        #[arg(long, default_value = "P2P_TOKEN")]
+        token_env: String,
+        /// 本地监听地址（随后可用 rdp-connect/vnc-connect 连接此地址）
+        #[arg(long, default_value = "127.0.0.1:13389")]
+        listen: SocketAddr,
+        /// UDP 打洞窗口（毫秒）
+        #[arg(long, default_value_t = 1500)]
+        punch_window_ms: u64,
+        /// 跳过 UDP 打洞直接走中继
+        #[arg(long)]
+        force_relay: bool,
+    },
     /// 管理本地持久化设备库（JSON，零明文凭据）
     Devices {
         #[command(subcommand)]
@@ -265,6 +320,19 @@ fn resolve_addr(host: &str, port: u16) -> anyhow::Result<SocketAddr> {
         .with_context(|| format!("failed to resolve {host}:{port}"))?
         .next()
         .with_context(|| format!("no socket address resolved for {host}:{port}"))
+}
+
+fn resolve_endpoint(raw: &str) -> anyhow::Result<SocketAddr> {
+    let addrs: Vec<SocketAddr> = raw
+        .to_socket_addrs()
+        .with_context(|| format!("failed to resolve {raw}"))?
+        .collect();
+    addrs
+        .iter()
+        .find(|addr| addr.is_ipv4())
+        .or_else(|| addrs.first())
+        .copied()
+        .with_context(|| format!("no socket address resolved for {raw}"))
 }
 
 fn parse_vnc_security_token(token: &str) -> anyhow::Result<VncSecurityType> {
@@ -922,6 +990,84 @@ async fn main() -> anyhow::Result<()> {
             }
             sftp.close().await?;
             client.disconnect().await?;
+        }
+        Commands::P2pServe {
+            listen,
+            punch_timeout_ms,
+        } => {
+            let config = P2pServerConfig {
+                punch_timeout: Duration::from_millis(punch_timeout_ms.max(100)),
+            };
+            let server = P2pServer::bind(listen, config).await?;
+            let addr = server.local_addr()?;
+            println!("P2P rendezvous+relay server listening on {addr} (TCP + UDP)");
+            info!(%addr, "P2P server started");
+            server.run().await?;
+        }
+        Commands::P2pHost {
+            server,
+            room,
+            token_env,
+            target,
+            punch_window_ms,
+            force_relay,
+        } => {
+            let token = std::env::var(&token_env)
+                .with_context(|| format!("failed to read P2P room token env {token_env}"))?;
+            let server_addr = resolve_endpoint(&server)?;
+            let target_addr = resolve_endpoint(&target)?;
+            let mut cfg = HostConfig::new(server_addr, room.clone(), token, target_addr);
+            cfg.punch_window = Duration::from_millis(punch_window_ms.max(10));
+            cfg.force_relay = force_relay;
+            println!(
+                "P2P host: room='{room}' target={target_addr} server={server_addr}; waiting for guests (Ctrl+C to stop)"
+            );
+            loop {
+                match connect_host(&cfg).await {
+                    Ok(established) => {
+                        println!(
+                            "P2P paired with guest: path={} peer={:?}",
+                            established.path, established.peer_addr
+                        );
+                        if let Err(err) = run_host_tunnel(established.transport, target_addr).await
+                        {
+                            eprintln!("P2P tunnel ended with error: {err}");
+                        } else {
+                            println!("P2P tunnel closed by guest; waiting for next guest...");
+                        }
+                    }
+                    Err(err) => eprintln!("P2P host connect failed: {err}"),
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        }
+        Commands::P2pConnect {
+            server,
+            room,
+            token_env,
+            listen,
+            punch_window_ms,
+            force_relay,
+        } => {
+            let token = std::env::var(&token_env)
+                .with_context(|| format!("failed to read P2P room token env {token_env}"))?;
+            let server_addr = resolve_endpoint(&server)?;
+            let listener = tokio::net::TcpListener::bind(listen)
+                .await
+                .with_context(|| format!("failed to bind local tunnel listener {listen}"))?;
+            let local_addr = listener.local_addr()?;
+            let mut cfg = GuestConfig::new(server_addr, room.clone(), token);
+            cfg.punch_window = Duration::from_millis(punch_window_ms.max(10));
+            cfg.force_relay = force_relay;
+            println!("P2P guest: room='{room}' server={server_addr}; requesting tunnel...");
+            let established = connect_guest(&cfg).await?;
+            println!(
+                "P2P tunnel ready: path={} peer={:?} local={local_addr}",
+                established.path, established.peer_addr
+            );
+            println!("Forwarding {local_addr} -> room '{room}' target via server (Ctrl+C to stop)");
+            run_guest_tunnel(established.transport, listener).await?;
+            println!("P2P tunnel closed.");
         }
         Commands::Devices { action } => match action {
             DeviceAction::List { file } => {

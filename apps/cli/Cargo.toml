@@ -11,6 +11,7 @@ pr-apple.workspace = true
 pr-discovery.workspace = true
 pr-media.workspace = true
 pr-net.workspace = true
+pr-p2p.workspace = true
 pr-rdp.workspace = true
 pr-vnc.workspace = true
 pr-ssh.workspace = true

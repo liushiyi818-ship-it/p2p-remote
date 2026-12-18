@@ -25,10 +25,11 @@ p2p-remote/
 │  ├─ pr-ssh/         # russh 0.66（ring 后端）：配置、PTY、隧道管理、RFC 4253 banner 读取
 │  ├─ pr-decode/      # 解码 trait、统一编码回退协商（H.264 4:2:0 / payload 123）、Windows/Android 骨架
 │  ├─ pr-net/         # 网络抽象：直连 TCP（含超时）/ UDP 保活；M4 接 tsnet
+│  ├─ pr-p2p/         # 自建 P2P：TCP/UDP 单端口信令、UDP 打洞直连、TCP 中继回退与多流隧道
 │  ├─ pr-discovery/   # mDNS/Bonjour（mdns-sd 0.23：_rfb._tcp、_rdp._tcp）
 │  └─ pr-ffi/         # FFI 出口（flutter_rust_bridge 配置就绪，含局域网发现/会话/TOFU/输入分发 DTO）
 ├─ apps/
-│  ├─ cli/            # prdesk 命令行（list / connect / probe-* / rdp-connect / vnc-connect / ssh-connect / sftp-ls）
+│  ├─ cli/            # prdesk 命令行（list / connect / probe-* / rdp-connect / vnc-connect / ssh-connect / sftp-ls / p2p-serve / p2p-host / p2p-connect）
 │  ├─ flutter/        # Windows / Android 客户端（设备库、会话页、SSH 终端页、设置页、TOFU 弹窗、Widget 测试）
 │  └─ apple/          # macOS / iOS 客户端占位（由 Apple 团队维护）
 ├─ go/tailnet/        # M4：tsnet 包装
@@ -40,7 +41,7 @@ p2p-remote/
 ## 快速验证与局域网探测
 
 ```bash
-# 静态检查与全量测试（当前 141 / 141 通过，另有 2 个需真实服务端的 #[ignore] 联调测试）
+# 静态检查与全量测试（当前 154 / 154 通过，另有 2 个需真实服务端的 #[ignore] 联调测试）
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
@@ -55,11 +56,35 @@ cargo run -p prdesk -- probe-vnc <VNC-IP>
 cargo run -p prdesk -- probe-ssh <SSH-IP>
 ```
 
+## 自建 P2P 远程通道（可直接实测）
+
+`pr-p2p` 用一个端口同时提供 TCP 信令/中继与 UDP 打洞协调；两端先尝试 UDP 打洞直连，失败自动回退 TCP 中继。房间令牌只从环境变量读取，服务端不保存明文令牌，仅转发双端 HMAC 证明。
+
+```bash
+# 终端 1：信令 + 中继服务端（云主机或局域网机器，放行 TCP+UDP 7000）
+cargo run -p prdesk -- p2p-serve --listen 0.0.0.0:7000
+
+# 终端 2：被控端（如 Windows 主机）注册房间并暴露本地 RDP 服务
+P2P_TOKEN=... cargo run -p prdesk -- p2p-host \
+  --server <server-ip>:7000 --room demo --target 127.0.0.1:3389
+
+# 终端 3：控制端加入房间，本地 127.0.0.1:13389 转发到被控端目标服务
+P2P_TOKEN=... cargo run -p prdesk -- p2p-connect \
+  --server <server-ip>:7000 --room demo --listen 127.0.0.1:13389
+
+# 随后连接本地转发端口即可（也可以用 VNC 5900 / SSH 22 / 任意 TCP 服务）
+RDP_PASSWORD=... cargo run -p prdesk -- rdp-connect 127.0.0.1 --port 13389 -u <用户名>
+
+# 防火墙限制 UDP 或调试中继时可跳过打洞（两端都加）
+#   --force-relay
+```
+
 ## 当前状态与下一步
 
-- **已完成**：共享 Rust 内核 M0 离线管线 + M1 能力回退/剪贴板/输入源/重连 + M2 真实协议库接入（`mdns-sd`、`ironrdp` 真实 TLS/NLA 连接 + 活跃会话图形更新/键鼠/滚轮输入转发 + EGFX 动态通道（V8 非 AVC 表面更新合成/帧确认与 `EgfxFrameComplete` 事件，并可通过 `EgfxH264DecoderFactory` 注入解码器启用 AVC420）+ CLIPRDR Unicode 文本剪贴板 + DISP 动态分辨率请求与 DeactivateAll 自动重激活 + RDPSND/AUDIO_PLAYBACK_DVC 音频协商与 PCM 解码事件（`AudioPcm`/`AudioVolume`/`AudioPitch`/`AudioClose`）、`russh` + SFTP、`pr-vnc` RFB 3.8/VeNCrypt/RSA-AES/Tight/ZRLE）+ `pr-rdp` 对照 Ferry `RDPClient` 补齐的能力（MS-RDPEI 触摸/笔输入 `enable_rdpei`/`rdpei_state`/`send_touch_event`/`send_pen_event`/`release_all_input` 取消接触、`RdpConnectionInfo::tls_server_certificate` 证书 SHA-256/SHA-1/CN 身份、`with_progress_callback` 的 `RdpConnectProgress::{Login,Session,Resizable,Logon}`、`RdpEndReason` 结束原因与 `RdpSessionEvent::LogonError`）+ `pr-media` 平台音频输出后端（Windows WASAPI 共享模式 `AUTOCONVERTPCM`、Android `AudioTrack` 手写 JNI 绑定与 `set_java_vm_from_jni_env`/`prdesk_android_bind_jni_env` 注册、音量缩放、采样率/声道切换自动重建、`FfiAudioPlayer`、`prdesk rdp-connect --play-audio`）+ `pr-ffi` 跨语言契约 + `apps/flutter` Windows/Android UI 与 `flutter_rust_bridge.yaml` 配置。
+- **已完成**：共享 Rust 内核 M0 离线管线 + M1 能力回退/剪贴板/输入源/重连 + M2 真实协议库接入（`mdns-sd`、`ironrdp` 真实 TLS/NLA 连接 + 活跃会话图形更新/键鼠/滚轮输入转发 + EGFX 动态通道（V8 非 AVC 表面更新合成/帧确认与 `EgfxFrameComplete` 事件，并可通过 `EgfxH264DecoderFactory` 注入解码器启用 AVC420）+ CLIPRDR Unicode 文本剪贴板 + DISP 动态分辨率请求与 DeactivateAll 自动重激活 + RDPSND/AUDIO_PLAYBACK_DVC 音频协商与 PCM 解码事件（`AudioPcm`/`AudioVolume`/`AudioPitch`/`AudioClose`）、`russh` + SFTP、`pr-vnc` RFB 3.8/VeNCrypt/RSA-AES/Tight/ZRLE）+ `pr-rdp` 对照 Ferry `RDPClient` 补齐的能力（MS-RDPEI 触摸/笔输入 `enable_rdpei`/`rdpei_state`/`send_touch_event`/`send_pen_event`/`release_all_input` 取消接触、`RdpConnectionInfo::tls_server_certificate` 证书 SHA-256/SHA-1/CN 身份、`with_progress_callback` 的 `RdpConnectProgress::{Login,Session,Resizable,Logon}`、`RdpEndReason` 结束原因与 `RdpSessionEvent::LogonError`）+ `pr-media` 平台音频输出后端（Windows WASAPI 共享模式 `AUTOCONVERTPCM`、Android `AudioTrack` 手写 JNI 绑定与 `set_java_vm_from_jni_env`/`prdesk_android_bind_jni_env` 注册、音量缩放、采样率/声道切换自动重建、`FfiAudioPlayer`、`prdesk rdp-connect --play-audio`）+ `pr-ffi` 跨语言契约 + `apps/flutter` Windows/Android UI 与 `flutter_rust_bridge.yaml` 配置 + `pr-p2p` 自建 P2P（TCP/UDP 同端口信令、UDP 打洞与可靠有序数据通道、TCP 中继回退、多流隧道，已接入 `prdesk p2p-serve/p2p-host/p2p-connect` 并完成本机直连 CLI 实测）。
 - **下一步（需真实设备/SDK 环境）**：
   1. 在局域网 Mac/Win/Linux 实机上运行 `prdesk` 探测与抓包对照（`pr-pcap` 校准线缆字节序）。
   2. 在装有 Flutter SDK 的 Windows/Android 机器执行 `flutter create --platforms=windows,android .`、`flutter test` 与 `flutter_rust_bridge_codegen generate`。
   3. 接入 Windows D3D11VA 共享纹理与 Android JNI `MediaCodec` 硬解后端。
   4. 在真实 Windows 11 RDP 会话与 Android 设备上联调 RDPSND/DVC → WASAPI/AudioTrack 音频播放（Android 需先在 embedding 中注册 `JNIEnv*`）并把 `FfiAudioPlayer` 接入 Flutter 事件循环。
+  5. 将 `pr-p2p` 经 `pr-ffi` / Flutter 接入 Windows 与 Android 客户端（当前本机缺少 Flutter/Android SDK，APK 构建待工具链就绪），并实测 NAT 后的公网打洞与中继回退。

@@ -9,6 +9,7 @@ members = [
     "crates/pr-ssh",
     "crates/pr-decode",
     "crates/pr-net",
+    "crates/pr-p2p",
     "crates/pr-discovery",
     "crates/pr-ffi",
     "apps/cli",
@@ -31,6 +32,7 @@ pr-rdp = { path = "crates/pr-rdp" }
 pr-ssh = { path = "crates/pr-ssh" }
 pr-decode = { path = "crates/pr-decode" }
 pr-net = { path = "crates/pr-net" }
+pr-p2p = { path = "crates/pr-p2p" }
 pr-discovery = { path = "crates/pr-discovery" }
 pr-ffi = { path = "crates/pr-ffi" }
 
