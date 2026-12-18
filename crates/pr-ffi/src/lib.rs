@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use pr_apple::{
-    build_set_display_configuration, input::encode_input_block, DisplayConfig, MediaStreamOffer,
-    DEFAULT_MEDIA_UDP_PORT,
+    build_set_display_configuration, compute_fingerprint_sha256, input::encode_input_block,
+    DisplayConfig, KnownHostsStore, MediaStreamOffer, DEFAULT_MEDIA_UDP_PORT,
 };
 use pr_core::{CoreError, InputEvent, ProtocolKind, Result, SessionEvent, VideoCodec};
 use pr_decode::{D3d11DecoderConfig, DecoderBackend, MediaCodecConfig};
@@ -184,6 +184,46 @@ pub struct SessionSnapshot {
     pub height: u32,
     pub texture: ExternalTextureHandle,
     pub connected: bool,
+}
+
+/// TOFU 主机公钥校验 DTO（与 Flutter `host_trust_dialog.dart` 对应）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FfiHostTrustResult {
+    pub trusted: bool,
+    pub is_new_host: bool,
+    pub fingerprint_sha256: String,
+    pub previous_fingerprint_sha256: Option<String>,
+}
+
+/// 校验远端主机公钥指纹（仅读取/比对，不在用户确认前自动写入或覆盖）。
+pub fn verify_host_key_tofu(
+    store: &KnownHostsStore,
+    host: &str,
+    port: u16,
+    public_key_der: &[u8],
+) -> FfiHostTrustResult {
+    let key_id = format!("{}:{}", host.trim().to_ascii_lowercase(), port);
+    let fp = compute_fingerprint_sha256(public_key_der);
+    match store.hosts.get(&key_id) {
+        None => FfiHostTrustResult {
+            trusted: false,
+            is_new_host: true,
+            fingerprint_sha256: fp,
+            previous_fingerprint_sha256: None,
+        },
+        Some(entry) if entry.fingerprint_sha256 == fp => FfiHostTrustResult {
+            trusted: true,
+            is_new_host: false,
+            fingerprint_sha256: fp,
+            previous_fingerprint_sha256: None,
+        },
+        Some(entry) => FfiHostTrustResult {
+            trusted: false,
+            is_new_host: false,
+            fingerprint_sha256: fp,
+            previous_fingerprint_sha256: Some(entry.fingerprint_sha256.clone()),
+        },
+    }
 }
 
 /// 供上层 UI 查询当前内核支持的协议清单。
@@ -430,5 +470,26 @@ mod tests {
         assert!(mgr.close_session(sid));
         assert!(mgr.snapshot(sid).is_err());
         assert!(mgr.list_snapshots().is_empty());
+    }
+
+    #[test]
+    fn tofu_host_key_verification_reports_unknown_trusted_and_mismatch() {
+        let mut store = KnownHostsStore::default();
+        let key_a = b"pubkey-der-a";
+        let key_b = b"pubkey-der-b";
+
+        let r1 = verify_host_key_tofu(&store, "mac.local", 5900, key_a);
+        assert!(!r1.trusted);
+        assert!(r1.is_new_host);
+
+        store.replace_key("mac.local", 5900, key_a);
+        let r2 = verify_host_key_tofu(&store, "mac.local", 5900, key_a);
+        assert!(r2.trusted);
+        assert!(!r2.is_new_host);
+
+        let r3 = verify_host_key_tofu(&store, "mac.local", 5900, key_b);
+        assert!(!r3.trusted);
+        assert!(!r3.is_new_host);
+        assert!(r3.previous_fingerprint_sha256.is_some());
     }
 }

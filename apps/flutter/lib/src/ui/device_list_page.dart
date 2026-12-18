@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../bridge/pr_ffi_api.dart';
 import '../models/device.dart';
 import 'session_page.dart';
+import 'settings_page.dart';
 import 'ssh_terminal_page.dart';
 
 /// 设备库主页：支持协议筛选、局域网 mDNS 扫描、手动添加/删除设备。
@@ -38,6 +39,7 @@ class _DeviceListPageState extends State<DeviceListPage> {
 
   ProtocolKind? _filter;
   bool _scanning = false;
+  ClientSettings _settings = const ClientSettings();
 
   List<RemoteDevice> get _visibleDevices => _filter == null
       ? _devices
@@ -47,7 +49,7 @@ class _DeviceListPageState extends State<DeviceListPage> {
     if (_scanning) return;
     setState(() => _scanning = true);
     try {
-      final found = await widget.bridge.discoverLanDevices();
+      final found = await widget.bridge.discoverLanDevices(timeoutMs: _settings.lanScanTimeoutMs);
       if (!mounted) return;
       var added = 0;
       setState(() {
@@ -75,7 +77,7 @@ class _DeviceListPageState extends State<DeviceListPage> {
     final portCtrl = TextEditingController(text: '5900');
     final userCtrl = TextEditingController();
     var protocol = ProtocolKind.appleScreenSharing;
-    var h264Only = true;
+    var h264Only = _settings.defaultH264Only;
 
     final created = await showDialog<RemoteDevice>(
       context: context,
@@ -192,6 +194,20 @@ class _DeviceListPageState extends State<DeviceListPage> {
       appBar: AppBar(
         title: const Text('p2p-remote 设备库'),
         actions: [
+          IconButton(
+            tooltip: '客户端设置',
+            icon: const Icon(Icons.settings_outlined),
+            onPressed: () {
+              Navigator.of(context).push(
+                MaterialPageRoute<void>(
+                  builder: (_) => SettingsPage(
+                    initialSettings: _settings,
+                    onChanged: (next) => setState(() => _settings = next),
+                  ),
+                ),
+              );
+            },
+          ),
           IconButton(
             tooltip: '扫描局域网设备',
             onPressed: _scanning ? null : _scanLan,
