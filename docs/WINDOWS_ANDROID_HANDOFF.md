@@ -10,7 +10,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-当前离线验证基线：**100 / 100** Rust 单元测试与集成测试全部通过。
+当前离线验证基线：**104 / 104** Rust 单元测试与集成测试通过；另有 1 个需真实 VNC 服务端的 `#[ignore]` 联调测试（`PRDESK_VNC_HOST=... PRDESK_VNC_PASSWORD=... cargo test -p pr-vnc --test live_vnc -- --ignored --nocapture`）。
 
 ## 2. 局域网多协议探测（`prdesk`）
 
@@ -26,6 +26,11 @@ cargo run -p prdesk -- probe-rdp <win-ip-or-host> -u <username>
 
 # 标准 VNC（RFB 3.8）握手探测
 cargo run -p prdesk -- probe-vnc <vnc-ip-or-host>
+
+# 标准 VNC 真实服务端认证/解码联调（密码从环境变量读取，不落盘）
+# 例：VNC_PASSWORD=... cargo run -p prdesk -- vnc-connect 192.168.1.20 --security vnc-auth --frames 1 --dump-ppm frame.ppm
+# VeNCrypt TLS 需加 --tls-cert-sha256 <sha256>；RSA-AES 首次运行会打印主机公钥指纹，核对后用 --rsa-host-key-sha256 <sha256> 重连
+cargo run -p prdesk -- vnc-connect <vnc-ip-or-host> [--user <name>] [--security vencrypt,ra2_256,vnc-auth,none] [--frames 1] [--dump-ppm frame.ppm]
 
 # SSH 服务端 banner 探测（RFC 4253）
 cargo run -p prdesk -- probe-ssh <ssh-ip-or-host>
@@ -54,5 +59,5 @@ flutter test
 - [x] `crates/pr-discovery`：已接入纯 Rust `mdns-sd` 0.23（`Apache-2.0 OR MIT`）
 - [x] `crates/pr-rdp`：已接入 `ironrdp` 0.18 真实 TPKT/X.224 `ConnectionRequest` / `ConnectionConfirm` 编解码与协商流程，待补 TLS/NLA 传输
 - [x] `crates/pr-ssh`：已接入 `russh` 0.66（`ring` 后端，`Apache-2.0`）、隧道/PTY 管理与 RFC 4253 banner 读取，待补 interactive auth/PTY 循环
-- [x] `crates/pr-vnc`：已实现 RFB 3.8 握手、常用消息编解码、`Framebuffer`（`Raw`/`CopyRect`/`DesktopSize`）、`Tight` 控制字节/紧凑长度/密钥位序规整、`TpixelCodec` 按协商 `PixelFormat` 解析 TPIXEL（32bpp depth-24 8-bit 紧凑 3 字节 `[R,G,B]`，其余真彩格式回落完整 `PIXEL`）、`TightDecoderState` 4 条持久化 zlib 流驱动的 `Tight Fill` 与 `Tight Basic`（Copy/调色板/Gradient，控制字节 reset 掩码对所有子编码生效）、`Tight JPEG` 子编码（`jpeg-decoder` 0.3 纯 Rust 解码并校验尺寸，默认编码列表声明 JPEG Quality Level 伪编码 -23），以及 `ZrleDecoderState`（持久 zlib 流、按协商像素格式解析 CPIXEL、64×64 tile 的 Raw/Solid/Packed Palette/Plain RLE/Palette RLE，`VncDecoderState` 统一复用），以及 `vencrypt` 模块的 VeNCrypt 0.2 版本/子类型协商、`rustls` 0.23（`ring` 后端）TLS 升级（支持系统根证书或服务器叶子证书 SHA-256 指纹固定/TOFU）、`X509Vnc`/`X509Plain`/`X509None` 与 `Plain` 子类型认证（VNC auth DES-ECB、Plain 凭据负载）、`SecurityResult` 及 `VncTransport`（`Plain`/`Tls`）统一读写；以及 `VncSession::handshake_vnc_auth` 独立 VNC auth 握手（DES-ECB 挑战响应）、`rsa_aes` 模块的 RSA-AES 安全类型（RA2/RA2ne/RA2_256/RA2ne_256，RSA PKCS#1 v1.5 密钥与随机数交换、SHA-1/SHA-256 派生 AES-128/256-EAX 分帧流、公钥哈希确认、UserPass/Pass 凭据传输、主机公钥 SHA-1/RealVNC 展示指纹与 SHA-256 指纹回调校验，RA2ne 认证后恢复明文传输）；匿名 TLS 子类型（257–259）因 rustls 不支持而返回 `Unimplemented`；以及 `VncSession` 解码器消息循环（`VncEvent::{FramebufferUpdated,Bell,ClipboardText}`、`read_server_message` 分发并丢弃 `SetColourMapEntries`、每次 `FramebufferUpdate` 后发送增量请求且 `DesktopSize` 后改为非增量新尺寸请求、`connect` 持续循环至服务端 EOF），待补完整 TCP/认证驱动、凭据钥匙串/UI 与客户端调用接线
+- [x] `crates/pr-vnc`：已实现 RFB 3.8 握手、常用消息编解码、`Framebuffer`（`Raw`/`CopyRect`/`DesktopSize`）、`Tight` 控制字节/紧凑长度/密钥位序规整、`TpixelCodec` 按协商 `PixelFormat` 解析 TPIXEL（32bpp depth-24 8-bit 紧凑 3 字节 `[R,G,B]`，其余真彩格式回落完整 `PIXEL`）、`TightDecoderState` 4 条持久化 zlib 流驱动的 `Tight Fill` 与 `Tight Basic`（Copy/调色板/Gradient，控制字节 reset 掩码对所有子编码生效）、`Tight JPEG` 子编码（`jpeg-decoder` 0.3 纯 Rust 解码并校验尺寸，默认编码列表声明 JPEG Quality Level 伪编码 -23），以及 `ZrleDecoderState`（持久 zlib 流、按协商像素格式解析 CPIXEL、64×64 tile 的 Raw/Solid/Packed Palette/Plain RLE/Palette RLE，`VncDecoderState` 统一复用），以及 `vencrypt` 模块的 VeNCrypt 0.2 版本/子类型协商、`rustls` 0.23（`ring` 后端）TLS 升级（支持系统根证书或服务器叶子证书 SHA-256 指纹固定/TOFU）、`X509Vnc`/`X509Plain`/`X509None` 与 `Plain` 子类型认证（VNC auth DES-ECB、Plain 凭据负载）、`SecurityResult` 及 `VncTransport`（`Plain`/`Tls`）统一读写；以及 `VncSession::handshake_vnc_auth` 独立 VNC auth 握手（DES-ECB 挑战响应）、`rsa_aes` 模块的 RSA-AES 安全类型（RA2/RA2ne/RA2_256/RA2ne_256，RSA PKCS#1 v1.5 密钥与随机数交换、SHA-1/SHA-256 派生 AES-128/256-EAX 分帧流、公钥哈希确认、UserPass/Pass 凭据传输、主机公钥 SHA-1/RealVNC 展示指纹与 SHA-256 指纹回调校验，RA2ne 认证后恢复明文传输）；匿名 TLS 子类型（257–259）因 rustls 不支持而返回 `Unimplemented`；以及 `VncSession` 解码器消息循环（`VncEvent::{FramebufferUpdated,Bell,ClipboardText}`、`read_server_message` 分发并丢弃 `SetColourMapEntries`、每次 `FramebufferUpdate` 后发送增量请求且 `DesktopSize` 后改为非增量新尺寸请求、`connect` 持续循环至服务端 EOF）；以及 `VncClient`/`VncTcpClient` TCP 认证驱动（`handshake` 自动按服务端选择分发 `None`/`VncAuth`/`VeNCrypt`/RSA-AES 认证、统一 `VncClientTransport` 读写与加密/证书指纹查询、`connect`/`connect_with_timeout` 覆盖连接+认证总超时、输入事件/剪贴板/增量刷新请求与 `run` 解码循环、RSA 主机公钥回调在发送客户端密钥前校验、凭据仅来自调用方/环境变量），以及 `prdesk vnc-connect` 真机联调命令与 `crates/pr-vnc/tests/live_vnc.rs` 环境变量驱动 live 测试，待补真实服务端实机验证记录、凭据钥匙串/UI 与客户端调用接线
 - [x] `apps/flutter`：已完成设备库（扫描/筛选/增删）、远程会话页（手势/粘性修饰键/分辨率切换）、SSH 终端页占位、客户端设置页、TOFU 主机指纹确认弹窗及基础测试文件
