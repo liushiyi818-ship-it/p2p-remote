@@ -43,6 +43,88 @@ void main() {
     expect(await bridge.listSnapshots(), isEmpty);
   });
 
+  test('P2P configs match Rust FFI JSON and mock tunnels expose direct/relay state',
+      () async {
+    final hostJson = const P2pHostConfig(
+      server: '203.0.113.1:7000',
+      room: 'demo',
+      token: 'secret-token',
+      target: '127.0.0.1:3389',
+    ).toJson();
+    expect(hostJson['punch_window_ms'], 1500);
+    expect(hostJson['force_relay'], isFalse);
+    expect(hostJson['target'], '127.0.0.1:3389');
+
+    final guestJson = const P2pGuestConfig(
+      server: '203.0.113.1:7000',
+      room: 'demo',
+      token: 'secret-token',
+      listen: '127.0.0.1:0',
+      forceRelay: true,
+    ).toJson();
+    expect(guestJson['listen'], '127.0.0.1:0');
+    expect(guestJson['force_relay'], isTrue);
+
+    final parsed = P2pTunnelState.fromJson({
+      'active': true,
+      'path': 'Direct',
+      'room': 'demo',
+      'peer_addr': '198.51.100.2:40000',
+      'local_listen_addr': '127.0.0.1:13389',
+      'target_addr': null,
+    });
+    expect(parsed.path, TunnelPath.direct);
+    expect(parsed.peerAddr, '198.51.100.2:40000');
+    expect(parsed.localListenAddr, '127.0.0.1:13389');
+
+    final bridge = MockPrFfiBridge();
+    final host = await bridge.startP2pHost(
+      const P2pHostConfig(
+        server: '203.0.113.1:7000',
+        room: 'demo',
+        token: 'secret-token',
+        target: '127.0.0.1:3389',
+      ),
+    );
+    final hostState = await host.currentState();
+    expect(hostState.active, isTrue);
+    expect(hostState.path, TunnelPath.direct);
+    expect(hostState.targetAddr, '127.0.0.1:3389');
+    expect(hostState.peerAddr, isNotNull);
+
+    final guest = await bridge.startP2pGuest(
+      const P2pGuestConfig(
+        server: '203.0.113.1:7000',
+        room: 'demo',
+        token: 'secret-token',
+        listen: '127.0.0.1:0',
+        forceRelay: true,
+      ),
+    );
+    final guestState = await guest.currentState();
+    expect(guestState.path, TunnelPath.relay);
+    expect(guestState.peerAddr, isNull);
+    expect(guestState.localListenAddr, '127.0.0.1:13389');
+    expect(await guest.stop(), isTrue);
+    expect(await guest.stop(), isFalse);
+    expect((await guest.currentState()).active, isFalse);
+
+    expect(await host.stop(), isTrue);
+    expect((await host.currentState()).active, isFalse);
+
+    await expectLater(
+      bridge.startP2pGuest(
+        const P2pGuestConfig(
+          server: '203.0.113.1:7000',
+          room: 'demo',
+          token: '',
+          listen: '127.0.0.1:0',
+        ),
+      ),
+      throwsArgumentError,
+    );
+  });
+
   testWidgets('DeviceListPage renders demo devices and filters by protocol', (tester) async {
     final bridge = MockPrFfiBridge();
     await tester.pumpWidget(
