@@ -15,16 +15,25 @@ use ironrdp::connector::{
     DesktopSize, ServerName,
 };
 use ironrdp::core::{decode, encode_vec};
+use ironrdp::graphics::image_processing::PixelFormat;
+use ironrdp::input::{
+    Database as InputDatabase, MouseButton as RdpMouseButton, MousePosition,
+    Operation as InputOperation, Scancode, WheelRotations,
+};
 use ironrdp::pdu::gcc::{ConnectionType, KeyboardType, RdpVersion};
+use ironrdp::pdu::geometry::InclusiveRectangle;
+use ironrdp::pdu::input::fast_path::FastPathInputEvent;
 use ironrdp::pdu::nego::{ConnectionConfirm, ConnectionRequest, RequestFlags, SecurityProtocol};
 use ironrdp::pdu::rdp::capability_sets::{
-    client_codecs_capabilities, BitmapCodecs, MajorPlatformType, RailSupportLevel,
+    client_codecs_capabilities, BitmapCodecs, InputFlags, MajorPlatformType, RailSupportLevel,
 };
 use ironrdp::pdu::rdp::client_info::TimezoneInfo;
 use ironrdp::pdu::x224::X224;
+use ironrdp::session::image::DecodedImage;
+use ironrdp::session::{ActiveStage, ActiveStageBuilder, ActiveStageOutput};
 use ironrdp_tls::{CertificateValidationCallback, TlsStream};
-use ironrdp_tokio::TokioFramed;
-use pr_core::{CoreError, Result, VideoCodec};
+use ironrdp_tokio::{FramedWrite, TokioFramed};
+use pr_core::{CoreError, InputEvent, Result, VideoCodec};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -127,6 +136,62 @@ pub struct RdpConnectionInfo {
     pub tls_server_cert_sha256: String,
 }
 
+/// 图形更新区域（包含右/下边界，与 RDP `InclusiveRectangle` 一致）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RdpRect {
+    pub left: u16,
+    pub top: u16,
+    pub right: u16,
+    pub bottom: u16,
+}
+
+impl RdpRect {
+    pub fn width(&self) -> u16 {
+        self.right.saturating_sub(self.left).saturating_add(1)
+    }
+
+    pub fn height(&self) -> u16 {
+        self.bottom.saturating_sub(self.top).saturating_add(1)
+    }
+}
+
+impl From<InclusiveRectangle> for RdpRect {
+    fn from(rect: InclusiveRectangle) -> Self {
+        Self {
+            left: rect.left,
+            top: rect.top,
+            right: rect.right,
+            bottom: rect.bottom,
+        }
+    }
+}
+
+/// RDP 活跃会话输出事件（图形更新、指针与终止通知）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RdpSessionEvent {
+    GraphicsUpdate {
+        region: RdpRect,
+    },
+    PointerDefault,
+    PointerHidden,
+    PointerPosition {
+        x: u16,
+        y: u16,
+    },
+    PointerBitmap {
+        width: u16,
+        height: u16,
+        hotspot_x: u16,
+        hotspot_y: u16,
+        /// 预乘 alpha 的 RGBA 指针位图。
+        rgba: Vec<u8>,
+    },
+    LogonComplete,
+    SessionId(u32),
+    DeactivateAll,
+    Terminate(String),
+}
+
 /// 读取一帧完整 TPKT 报文（4 字节头 + 载荷）。
 pub async fn read_tpkt_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Vec<u8>> {
     let mut header = [0u8; 4];
@@ -167,13 +232,17 @@ where
     Ok(confirm.0)
 }
 
-/// RDP 客户端会话（持有已认证的 TLS 帧流，等待后续输入/图形管线接入）。
+/// RDP 客户端会话（持有已认证的 TLS 帧流与活跃阶段状态机）。
 pub struct RdpSession {
     config: RdpConfig,
     connected: bool,
     negotiated_protocol: Option<SecurityProtocol>,
     connection_info: Option<RdpConnectionInfo>,
     framed: Option<TokioFramed<TlsStream<TcpStream>>>,
+    active_stage: Option<ActiveStage>,
+    image: Option<DecodedImage>,
+    input: InputDatabase,
+    fastpath_input_supported: bool,
 }
 
 impl fmt::Debug for RdpSession {
@@ -195,6 +264,10 @@ impl RdpSession {
             negotiated_protocol: None,
             connection_info: None,
             framed: None,
+            active_stage: None,
+            image: None,
+            input: InputDatabase::new(),
+            fastpath_input_supported: false,
         }
     }
 
@@ -212,6 +285,197 @@ impl RdpSession {
 
     pub fn connection_info(&self) -> Option<&RdpConnectionInfo> {
         self.connection_info.as_ref()
+    }
+
+    /// 最近一次解码的帧缓冲（RgbA32，字节序 `[R, G, B, A]`）。
+    pub fn framebuffer(&self) -> Option<&[u8]> {
+        self.image.as_ref().map(DecodedImage::data)
+    }
+
+    /// 当前帧缓冲尺寸。
+    pub fn framebuffer_dimensions(&self) -> Option<(u16, u16)> {
+        self.image.as_ref().map(|img| (img.width(), img.height()))
+    }
+
+    /// 服务端是否允许发送 Fast-Path 输入事件。
+    pub fn supports_fastpath_input(&self) -> bool {
+        self.fastpath_input_supported
+    }
+
+    /// 读取并处理服务端下一条 PDU，返回图形/指针/会话事件。
+    ///
+    /// 服务端关闭连接或要求终止时返回 `Terminate` 并清理活跃状态。
+    pub async fn next_events(&mut self) -> Result<Vec<RdpSessionEvent>> {
+        if !self.is_connected() || self.active_stage.is_none() || self.image.is_none() {
+            return Err(CoreError::Protocol("RDP session is not active".into()));
+        }
+
+        let read_result = {
+            let framed = self.framed.as_mut().expect("checked connected");
+            let pdu = framed.read_pdu().await;
+            let received_at = framed.last_read_at();
+            pdu.map(|(action, payload)| (action, payload, received_at))
+        };
+        let (action, payload, received_at) = match read_result {
+            Ok(value) => value,
+            Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => {
+                self.clear_active();
+                return Ok(vec![RdpSessionEvent::Terminate(
+                    "server closed connection".to_owned(),
+                )]);
+            }
+            Err(err) => {
+                self.clear_active();
+                return Err(CoreError::Io(err));
+            }
+        };
+
+        let outputs = {
+            let stage = self.active_stage.as_mut().expect("checked active stage");
+            let image = self.image.as_mut().expect("checked image");
+            stage.process(image, action, &payload, received_at)
+        };
+        let outputs = match outputs {
+            Ok(outputs) => outputs,
+            Err(err) => {
+                self.clear_active();
+                return Err(CoreError::Protocol(format!(
+                    "RDP active stage failed: {err}"
+                )));
+            }
+        };
+
+        let mut events = Vec::new();
+        let mut terminated = false;
+        for output in outputs {
+            match output {
+                ActiveStageOutput::ResponseFrame(frame) => {
+                    if !frame.is_empty() {
+                        if let Err(err) = self.write_frame(&frame).await {
+                            self.clear_active();
+                            return Err(err);
+                        }
+                    }
+                }
+                ActiveStageOutput::GraphicsUpdate(rect) => {
+                    events.push(RdpSessionEvent::GraphicsUpdate {
+                        region: rect.into(),
+                    });
+                }
+                ActiveStageOutput::PointerDefault => {
+                    events.push(RdpSessionEvent::PointerDefault);
+                }
+                ActiveStageOutput::PointerHidden => {
+                    events.push(RdpSessionEvent::PointerHidden);
+                }
+                ActiveStageOutput::PointerPosition { x, y } => {
+                    events.push(RdpSessionEvent::PointerPosition { x, y });
+                }
+                ActiveStageOutput::PointerBitmap(pointer) => {
+                    events.push(RdpSessionEvent::PointerBitmap {
+                        width: pointer.width,
+                        height: pointer.height,
+                        hotspot_x: pointer.hotspot_x,
+                        hotspot_y: pointer.hotspot_y,
+                        rgba: pointer.bitmap_data.clone(),
+                    });
+                }
+                ActiveStageOutput::SaveSessionInfo {
+                    logon_complete: true,
+                } => {
+                    events.push(RdpSessionEvent::LogonComplete);
+                }
+                ActiveStageOutput::SaveSessionInfo { .. } => {}
+                ActiveStageOutput::SessionId(id) => {
+                    events.push(RdpSessionEvent::SessionId(id));
+                }
+                ActiveStageOutput::DeactivateAll => {
+                    events.push(RdpSessionEvent::DeactivateAll);
+                }
+                ActiveStageOutput::Terminate(reason) => {
+                    terminated = true;
+                    events.push(RdpSessionEvent::Terminate(reason.description()));
+                }
+                _ => {}
+            }
+        }
+        if terminated {
+            self.clear_active();
+        }
+        Ok(events)
+    }
+
+    /// 将 UI 统一输入事件编码为 RDP Fast-Path 输入并发送到服务端。
+    pub async fn send_input(&mut self, event: &InputEvent) -> Result<()> {
+        if !self.is_connected() || self.active_stage.is_none() || self.image.is_none() {
+            return Err(CoreError::Protocol("RDP session is not active".into()));
+        }
+        let (width, height) = {
+            let image = self.image.as_ref().expect("checked image");
+            (image.width(), image.height())
+        };
+        let operations = input_operations(event, width, height)?;
+        let events = self.input.apply(operations);
+        self.write_input_events(&events).await
+    }
+
+    /// 释放当前按下的所有按键与鼠标按钮。
+    pub async fn release_all_input(&mut self) -> Result<()> {
+        if !self.is_connected() || self.active_stage.is_none() || self.image.is_none() {
+            return Err(CoreError::Protocol("RDP session is not active".into()));
+        }
+        let events = self.input.release_all();
+        self.write_input_events(&events).await
+    }
+
+    async fn write_frame(&mut self, frame: &[u8]) -> Result<()> {
+        let framed = self
+            .framed
+            .as_mut()
+            .ok_or_else(|| CoreError::Protocol("RDP session is not connected".into()))?;
+        framed.write_all(frame).await?;
+        Ok(())
+    }
+
+    async fn write_input_events(&mut self, events: &[FastPathInputEvent]) -> Result<()> {
+        if events.is_empty() {
+            return Ok(());
+        }
+        if !self.fastpath_input_supported {
+            return Err(CoreError::Unimplemented(
+                "RDP slow-path input is not supported",
+            ));
+        }
+        let outputs = {
+            let stage = self
+                .active_stage
+                .as_mut()
+                .ok_or_else(|| CoreError::Protocol("RDP session is not active".into()))?;
+            let image = self
+                .image
+                .as_mut()
+                .ok_or_else(|| CoreError::Protocol("RDP session is not active".into()))?;
+            stage.process_fastpath_input(image, events)
+        };
+        let outputs = outputs.map_err(|err| {
+            CoreError::Protocol(format!("RDP fast-path input encoding failed: {err}"))
+        })?;
+        for output in outputs {
+            if let ActiveStageOutput::ResponseFrame(frame) = output {
+                if !frame.is_empty() {
+                    self.write_frame(&frame).await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn clear_active(&mut self) {
+        self.connected = false;
+        self.framed = None;
+        self.active_stage = None;
+        self.input = InputDatabase::new();
+        self.fastpath_input_supported = false;
     }
 
     /// 在已有异步流上执行初始 X.224 协商并记录服务端选定的安全协议。
@@ -317,11 +581,34 @@ impl RdpSession {
             kerberos_authenticated: result.kerberos_authenticated,
             tls_server_cert_sha256: to_hex(&cert_sha256),
         };
+        let fastpath_input_supported = result
+            .input_flags
+            .intersects(InputFlags::FASTPATH_INPUT | InputFlags::FASTPATH_INPUT_2);
+        let active_stage = ActiveStageBuilder {
+            static_channels: result.static_channels,
+            user_channel_id: result.user_channel_id,
+            io_channel_id: result.io_channel_id,
+            message_channel_id: result.message_channel_id,
+            share_id: result.share_id,
+            compression_type: result.compression_type,
+            enable_server_pointer: result.enable_server_pointer,
+            pointer_software_rendering: result.pointer_software_rendering,
+        }
+        .build();
+        let image = DecodedImage::new(
+            PixelFormat::RgbA32,
+            result.desktop_size.width,
+            result.desktop_size.height,
+        );
 
         self.negotiated_protocol = Some(info.selected_protocol);
         self.connected = true;
         self.connection_info = Some(info.clone());
         self.framed = Some(framed);
+        self.active_stage = Some(active_stage);
+        self.image = Some(image);
+        self.input = InputDatabase::new();
+        self.fastpath_input_supported = fastpath_input_supported;
         Ok(info)
     }
 
@@ -408,6 +695,229 @@ impl ironrdp_tokio::NetworkClient for LocalOnlyNetworkClient {
             "Kerberos/KDC network requests are not supported (NTLM-only NLA)",
         )))
     }
+}
+
+fn input_operations(event: &InputEvent, width: u16, height: u16) -> Result<Vec<InputOperation>> {
+    let mut operations = Vec::new();
+    match event {
+        InputEvent::PointerMove { x, y } => {
+            operations.push(InputOperation::MouseMove(MousePosition {
+                x: clamp_axis(*x, width),
+                y: clamp_axis(*y, height),
+            }));
+        }
+        InputEvent::PointerButton {
+            button,
+            pressed,
+            x,
+            y,
+        } => {
+            let button = rdp_mouse_button(*button)?;
+            operations.push(InputOperation::MouseMove(MousePosition {
+                x: clamp_axis(*x, width),
+                y: clamp_axis(*y, height),
+            }));
+            operations.push(if *pressed {
+                InputOperation::MouseButtonPressed(button)
+            } else {
+                InputOperation::MouseButtonReleased(button)
+            });
+        }
+        InputEvent::Scroll { dx, dy } => {
+            if *dy != 0 {
+                operations.push(InputOperation::WheelRotations(WheelRotations {
+                    is_vertical: true,
+                    rotation_units: if *dy < 0 { 1 } else { -1 },
+                }));
+            }
+            if *dx != 0 {
+                operations.push(InputOperation::WheelRotations(WheelRotations {
+                    is_vertical: false,
+                    rotation_units: if *dx > 0 { 1 } else { -1 },
+                }));
+            }
+        }
+        InputEvent::Key {
+            keysym,
+            keycode,
+            pressed,
+        } => {
+            operations.push(key_operation(*keysym, *keycode, *pressed)?);
+        }
+    }
+    Ok(operations)
+}
+
+fn clamp_axis(value: i32, size: u16) -> u16 {
+    let max = if size == 0 {
+        u16::MAX
+    } else {
+        size.saturating_sub(1)
+    };
+    value.clamp(0, i32::from(max)) as u16
+}
+
+fn rdp_mouse_button(button: u8) -> Result<RdpMouseButton> {
+    match button {
+        0 => Ok(RdpMouseButton::Left),
+        1 => Ok(RdpMouseButton::Middle),
+        2 => Ok(RdpMouseButton::Right),
+        3 => Ok(RdpMouseButton::X1),
+        4 => Ok(RdpMouseButton::X2),
+        other => Err(CoreError::Protocol(format!(
+            "unsupported RDP mouse button: {other}"
+        ))),
+    }
+}
+
+fn key_operation(keysym: u32, keycode: u32, pressed: bool) -> Result<InputOperation> {
+    if let Some(scancode) = keysym_to_scancode(keysym) {
+        return Ok(if pressed {
+            InputOperation::KeyPressed(scancode)
+        } else {
+            InputOperation::KeyReleased(scancode)
+        });
+    }
+    if let Some(ch) = keysym_to_unicode_char(keysym) {
+        return Ok(if pressed {
+            InputOperation::UnicodeKeyPressed(ch)
+        } else {
+            InputOperation::UnicodeKeyReleased(ch)
+        });
+    }
+    if keycode != 0 {
+        let raw = u16::try_from(keycode)
+            .map_err(|_| CoreError::Protocol(format!("RDP keycode out of range: {keycode}")))?;
+        let scancode = Scancode::from_u16(raw);
+        return Ok(if pressed {
+            InputOperation::KeyPressed(scancode)
+        } else {
+            InputOperation::KeyReleased(scancode)
+        });
+    }
+    Err(CoreError::Protocol(format!(
+        "unsupported RDP keysym: 0x{keysym:08x}"
+    )))
+}
+
+const F_KEY_SCANCODES: [u8; 12] = [
+    0x3B, 0x3C, 0x3D, 0x3E, 0x3F, 0x40, 0x41, 0x42, 0x43, 0x44, 0x57, 0x58,
+];
+
+fn keysym_to_scancode(keysym: u32) -> Option<Scancode> {
+    let (extended, code) = match keysym {
+        0xFF08 => (false, 0x0E),         // BackSpace
+        0xFF09 => (false, 0x0F),         // Tab
+        0xFF0D => (false, 0x1C),         // Return
+        0xFF1B => (false, 0x01),         // Escape
+        0xFF63 => (true, 0x52),          // Insert
+        0xFFFF => (true, 0x53),          // Delete
+        0xFF50 => (true, 0x47),          // Home
+        0xFF57 => (true, 0x4F),          // End
+        0xFF55 => (true, 0x49),          // Prior / Page_Up
+        0xFF56 => (true, 0x51),          // Next / Page_Down
+        0xFF51 => (true, 0x4B),          // Left
+        0xFF52 => (true, 0x48),          // Up
+        0xFF53 => (true, 0x4D),          // Right
+        0xFF54 => (true, 0x50),          // Down
+        0xFFE1 => (false, 0x2A),         // Shift_L
+        0xFFE2 => (false, 0x36),         // Shift_R
+        0xFFE3 => (false, 0x1D),         // Control_L
+        0xFFE4 => (true, 0x1D),          // Control_R
+        0xFFE5 => (false, 0x3A),         // Caps_Lock
+        0xFFE7 | 0xFFEB => (true, 0x5B), // Meta_L / Super_L
+        0xFFE8 | 0xFFEC => (true, 0x5C), // Meta_R / Super_R
+        0xFFE9 => (false, 0x38),         // Alt_L
+        0xFFEA => (true, 0x38),          // Alt_R
+        0xFF7F => (false, 0x45),         // Num_Lock
+        0xFF14 => (false, 0x46),         // Scroll_Lock
+        0xFF67 => (true, 0x5D),          // Menu
+        0xFF8D => (true, 0x1C),          // KP_Enter
+        0xFFAA => (true, 0x37),          // KP_Multiply
+        0xFFAB => (true, 0x4E),          // KP_Add
+        0xFFAD => (true, 0x4A),          // KP_Subtract
+        0xFFAE => (true, 0x53),          // KP_Decimal
+        0xFFAF => (true, 0x35),          // KP_Divide
+        0xFFB0..=0xFFB9 => {
+            let idx = (keysym - 0xFFB0) as usize;
+            (
+                true,
+                [0x52, 0x4F, 0x50, 0x51, 0x4B, 0x4C, 0x4D, 0x47, 0x48, 0x49][idx],
+            )
+        }
+        0xFFBE..=0xFFC9 => {
+            let idx = (keysym - 0xFFBE) as usize;
+            (false, F_KEY_SCANCODES[idx])
+        }
+        0x20..=0x7E => (false, ascii_to_scancode(keysym as u8)?),
+        _ => return None,
+    };
+    Some(Scancode::from_u8(extended, code))
+}
+
+fn ascii_to_scancode(byte: u8) -> Option<u8> {
+    match byte {
+        b'1' => Some(0x02),
+        b'2' => Some(0x03),
+        b'3' => Some(0x04),
+        b'4' => Some(0x05),
+        b'5' => Some(0x06),
+        b'6' => Some(0x07),
+        b'7' => Some(0x08),
+        b'8' => Some(0x09),
+        b'9' => Some(0x0A),
+        b'0' => Some(0x0B),
+        b'-' => Some(0x0C),
+        b'=' => Some(0x0D),
+        b'q' | b'Q' => Some(0x10),
+        b'w' | b'W' => Some(0x11),
+        b'e' | b'E' => Some(0x12),
+        b'r' | b'R' => Some(0x13),
+        b't' | b'T' => Some(0x14),
+        b'y' | b'Y' => Some(0x15),
+        b'u' | b'U' => Some(0x16),
+        b'i' | b'I' => Some(0x17),
+        b'o' | b'O' => Some(0x18),
+        b'p' | b'P' => Some(0x19),
+        b'[' => Some(0x1A),
+        b']' => Some(0x1B),
+        b'a' | b'A' => Some(0x1E),
+        b's' | b'S' => Some(0x1F),
+        b'd' | b'D' => Some(0x20),
+        b'f' | b'F' => Some(0x21),
+        b'g' | b'G' => Some(0x22),
+        b'h' | b'H' => Some(0x23),
+        b'j' | b'J' => Some(0x24),
+        b'k' | b'K' => Some(0x25),
+        b'l' | b'L' => Some(0x26),
+        b';' => Some(0x27),
+        b'\'' => Some(0x28),
+        b'`' => Some(0x29),
+        b'\\' => Some(0x2B),
+        b'z' | b'Z' => Some(0x2C),
+        b'x' | b'X' => Some(0x2D),
+        b'c' | b'C' => Some(0x2E),
+        b'v' | b'V' => Some(0x2F),
+        b'b' | b'B' => Some(0x30),
+        b'n' | b'N' => Some(0x31),
+        b'm' | b'M' => Some(0x32),
+        b',' => Some(0x33),
+        b'.' => Some(0x34),
+        b'/' => Some(0x35),
+        b' ' => Some(0x39),
+        _ => None,
+    }
+}
+
+fn keysym_to_unicode_char(keysym: u32) -> Option<char> {
+    let codepoint = if keysym >= 0x0100_0000 {
+        keysym - 0x0100_0000
+    } else if (0x20..=0xFF).contains(&keysym) {
+        keysym
+    } else {
+        return None;
+    };
+    char::from_u32(codepoint).filter(|ch| !ch.is_control())
 }
 
 fn rdp_error(stage: &str, err: &ironrdp::connector::ConnectorError) -> CoreError {
@@ -593,5 +1103,133 @@ mod tests {
             );
             srv.await.unwrap();
         });
+    }
+
+    #[test]
+    fn input_event_mapping_covers_keysyms_unicode_scroll_and_clamp() {
+        let ctrl = input_operations(
+            &InputEvent::Key {
+                keysym: 0xFFE3,
+                keycode: 0,
+                pressed: true,
+            },
+            1280,
+            720,
+        )
+        .unwrap();
+        assert!(
+            matches!(ctrl.as_slice(), [InputOperation::KeyPressed(scan)] if scan.as_u8() == (false, 0x1D))
+        );
+
+        let right = input_operations(
+            &InputEvent::Key {
+                keysym: 0xFF53,
+                keycode: 0,
+                pressed: false,
+            },
+            1280,
+            720,
+        )
+        .unwrap();
+        assert!(
+            matches!(right.as_slice(), [InputOperation::KeyReleased(scan)] if scan.as_u8() == (true, 0x4D))
+        );
+
+        let upper_a = input_operations(
+            &InputEvent::Key {
+                keysym: 0x41,
+                keycode: 0,
+                pressed: true,
+            },
+            1280,
+            720,
+        )
+        .unwrap();
+        assert!(
+            matches!(upper_a.as_slice(), [InputOperation::KeyPressed(scan)] if scan.as_u8() == (false, 0x1E))
+        );
+
+        let unicode = input_operations(
+            &InputEvent::Key {
+                keysym: 0x0100_0000 + 0x4E2D,
+                keycode: 0,
+                pressed: true,
+            },
+            1280,
+            720,
+        )
+        .unwrap();
+        assert!(matches!(
+            unicode.as_slice(),
+            [InputOperation::UnicodeKeyPressed('中')]
+        ));
+
+        let raw_keycode = input_operations(
+            &InputEvent::Key {
+                keysym: 0,
+                keycode: 0xE04B,
+                pressed: false,
+            },
+            1280,
+            720,
+        )
+        .unwrap();
+        assert!(
+            matches!(raw_keycode.as_slice(), [InputOperation::KeyReleased(scan)] if scan.as_u8() == (true, 0x4B))
+        );
+        assert!(input_operations(
+            &InputEvent::Key {
+                keysym: 0,
+                keycode: 0,
+                pressed: true,
+            },
+            1280,
+            720,
+        )
+        .is_err());
+
+        let clamped =
+            input_operations(&InputEvent::PointerMove { x: -5, y: 9999 }, 1280, 720).unwrap();
+        assert!(matches!(
+            clamped.as_slice(),
+            [InputOperation::MouseMove(MousePosition { x: 0, y: 719 })]
+        ));
+
+        let wheel_up = input_operations(&InputEvent::Scroll { dx: 0, dy: -2 }, 1280, 720).unwrap();
+        assert!(matches!(
+            wheel_up.as_slice(),
+            [InputOperation::WheelRotations(WheelRotations {
+                is_vertical: true,
+                rotation_units: 1,
+            })]
+        ));
+        let wheel_right =
+            input_operations(&InputEvent::Scroll { dx: 2, dy: 0 }, 1280, 720).unwrap();
+        assert!(matches!(
+            wheel_right.as_slice(),
+            [InputOperation::WheelRotations(WheelRotations {
+                is_vertical: false,
+                rotation_units: 1,
+            })]
+        ));
+
+        let button = input_operations(
+            &InputEvent::PointerButton {
+                button: 2,
+                pressed: true,
+                x: 10,
+                y: 20,
+            },
+            1280,
+            720,
+        )
+        .unwrap();
+        assert!(matches!(
+            button.as_slice(),
+            [
+                InputOperation::MouseMove(MousePosition { x: 10, y: 20 }),
+                InputOperation::MouseButtonPressed(RdpMouseButton::Right),
+            ]
+        ));
     }
 }

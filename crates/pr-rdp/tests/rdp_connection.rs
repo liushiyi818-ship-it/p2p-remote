@@ -1,16 +1,20 @@
 //! 进程内 ironrdp-server 回环集成测试：TLS 指纹固定、严格校验与 NLA/CredSSP 连接。
 
 use std::net::SocketAddr;
+use std::num::{NonZeroU16, NonZeroUsize};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use ironrdp::pdu::rdp::capability_sets::BitmapCodecs;
 use ironrdp_server::{
-    Credentials, DesktopSize, DisplayContext, DisplayUpdate, RdpServer, RdpServerDisplay,
-    RdpServerDisplayUpdates, RdpServerHandle, ServerResult, TlsIdentityCtx,
+    BitmapUpdate, Credentials, DesktopSize, DisplayContext, DisplayUpdate, KeyboardEvent,
+    MouseButton as ServerMouseButton, MouseEvent, PixelFormat, RdpServer, RdpServerDisplay,
+    RdpServerDisplayUpdates, RdpServerHandle, RdpServerInputHandler, ServerResult, TlsIdentityCtx,
 };
-use pr_core::CoreError;
-use pr_rdp::{RdpConfig, RdpSession};
+use pr_core::{CoreError, InputEvent};
+use pr_rdp::{RdpConfig, RdpRect, RdpSession, RdpSessionEvent};
+use tokio::sync::mpsc;
 
 const CERT_PEM: &str = "-----BEGIN CERTIFICATE-----
 MIIDJzCCAg+gAwIBAgIUWyyvrjdh2/+4T7/oXBMIadO5984wDQYJKoZIhvcNAQEL
@@ -67,14 +71,27 @@ const CERT_SHA256_HEX: &str = "7a4ce7045d39279d09220975f2016fdd9257bea4a037ff90f
 const USERNAME: &str = "alice";
 const PASSWORD: &str = "s3cret";
 
-struct TestDisplay;
+struct TestDisplay {
+    updates_rx: Option<mpsc::UnboundedReceiver<DisplayUpdate>>,
+}
 
 struct PendingUpdates;
+
+struct ChannelUpdates {
+    rx: mpsc::UnboundedReceiver<DisplayUpdate>,
+}
 
 #[async_trait]
 impl RdpServerDisplayUpdates for PendingUpdates {
     async fn next_update(&mut self) -> ServerResult<Option<DisplayUpdate>> {
         std::future::pending().await
+    }
+}
+
+#[async_trait]
+impl RdpServerDisplayUpdates for ChannelUpdates {
+    async fn next_update(&mut self) -> ServerResult<Option<DisplayUpdate>> {
+        Ok(self.rx.recv().await)
     }
 }
 
@@ -91,7 +108,34 @@ impl RdpServerDisplay for TestDisplay {
         &mut self,
         _ctx: DisplayContext,
     ) -> ServerResult<Box<dyn RdpServerDisplayUpdates>> {
-        Ok(Box::new(PendingUpdates))
+        Ok(match self.updates_rx.take() {
+            Some(rx) => Box::new(ChannelUpdates { rx }),
+            None => Box::new(PendingUpdates),
+        })
+    }
+}
+
+#[derive(Debug)]
+enum RecordedInput {
+    Key(KeyboardEvent),
+    Mouse(MouseEvent),
+}
+
+struct RecordingInput {
+    tx: Option<mpsc::UnboundedSender<RecordedInput>>,
+}
+
+impl RdpServerInputHandler for RecordingInput {
+    fn keyboard(&mut self, event: KeyboardEvent) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(RecordedInput::Key(event));
+        }
+    }
+
+    fn mouse(&mut self, event: MouseEvent) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(RecordedInput::Mouse(event));
+        }
     }
 }
 
@@ -120,7 +164,11 @@ fn temp_cert_paths() -> (std::path::PathBuf, std::path::PathBuf, std::path::Path
     (dir, cert_path, key_path)
 }
 
-async fn spawn_rdp_server(hybrid: bool) -> RunningServer {
+async fn spawn_rdp_server_inner(
+    hybrid: bool,
+    updates_rx: Option<mpsc::UnboundedReceiver<DisplayUpdate>>,
+    input_tx: Option<mpsc::UnboundedSender<RecordedInput>>,
+) -> RunningServer {
     let (dir, cert_path, key_path) = temp_cert_paths();
     let identity = TlsIdentityCtx::init_from_paths(&cert_path, &key_path).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
@@ -133,8 +181,9 @@ async fn spawn_rdp_server(hybrid: bool) -> RunningServer {
         builder.with_tls(acceptor)
     };
     let mut server = builder
-        .with_no_input()
-        .with_display_handler(TestDisplay)
+        .with_input_handler(RecordingInput { tx: input_tx })
+        .with_display_handler(TestDisplay { updates_rx })
+        .with_bitmap_codecs(BitmapCodecs(Vec::new()))
         .build();
 
     let handle = server.handle().clone();
@@ -154,6 +203,23 @@ async fn spawn_rdp_server(hybrid: bool) -> RunningServer {
         .unwrap()
         .expect("server should bind an address");
     RunningServer { addr, handle, task }
+}
+
+async fn spawn_rdp_server(hybrid: bool) -> RunningServer {
+    spawn_rdp_server_inner(hybrid, None, None).await
+}
+
+async fn spawn_active_rdp_server(
+    hybrid: bool,
+) -> (
+    RunningServer,
+    mpsc::UnboundedSender<DisplayUpdate>,
+    mpsc::UnboundedReceiver<RecordedInput>,
+) {
+    let (updates_tx, updates_rx) = mpsc::unbounded_channel();
+    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let server = spawn_rdp_server_inner(hybrid, Some(updates_rx), Some(input_tx)).await;
+    (server, updates_tx, input_rx)
 }
 
 fn default_config(addr: SocketAddr) -> RdpConfig {
@@ -309,6 +375,253 @@ async fn hybrid_nla_wrong_password_is_rejected() {
             "expected CoreError::Auth, got {err:?}"
         );
         assert!(!session.is_connected());
+        server.stop();
+    })
+    .await;
+}
+
+async fn wait_for_graphics_update(session: &mut RdpSession) -> RdpRect {
+    loop {
+        let events = tokio::time::timeout(Duration::from_secs(5), session.next_events())
+            .await
+            .expect("timed out waiting for RDP graphics update")
+            .expect("RDP next_events failed");
+        for event in events {
+            match event {
+                RdpSessionEvent::GraphicsUpdate { region } => return region,
+                RdpSessionEvent::Terminate(reason) => {
+                    panic!("RDP session terminated while waiting for graphics: {reason}")
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+async fn next_record(input_rx: &mut mpsc::UnboundedReceiver<RecordedInput>) -> RecordedInput {
+    tokio::time::timeout(Duration::from_secs(5), input_rx.recv())
+        .await
+        .expect("timed out waiting for server input event")
+        .expect("server input channel closed")
+}
+
+#[tokio::test]
+async fn active_session_receives_bitmap_update_into_framebuffer() {
+    run_local(async {
+        let (server, updates_tx, _input_rx) = spawn_active_rdp_server(false).await;
+        let mut cfg = default_config(server.addr);
+        cfg.enable_nla = false;
+        let mut session = RdpSession::new(cfg);
+
+        let info = session
+            .connect_with_timeout(PASSWORD, Duration::from_secs(15))
+            .await
+            .expect("pinned TLS active-stage connect should succeed");
+        assert_eq!((info.desktop_width, info.desktop_height), (1280, 720));
+        assert_eq!(session.framebuffer_dimensions(), Some((1280, 720)));
+        assert!(session.framebuffer().is_some());
+        assert!(session.supports_fastpath_input());
+
+        let pixels: Vec<u8> = (0..16u8)
+            .flat_map(|i| [i.wrapping_mul(10), i.wrapping_mul(5) + 1, 200 - i, 255])
+            .collect();
+        updates_tx
+            .send(DisplayUpdate::Bitmap(BitmapUpdate {
+                x: 10,
+                y: 20,
+                width: NonZeroU16::new(4).unwrap(),
+                height: NonZeroU16::new(4).unwrap(),
+                format: PixelFormat::RgbA32,
+                data: pixels.clone().into(),
+                stride: NonZeroUsize::new(16).unwrap(),
+            }))
+            .unwrap();
+
+        let region = wait_for_graphics_update(&mut session).await;
+        assert_eq!(
+            (region.left, region.top, region.right, region.bottom),
+            (10, 20, 13, 23)
+        );
+        assert_eq!((region.width(), region.height()), (4, 4));
+
+        let fb = session.framebuffer().expect("framebuffer should exist");
+        let stride = 1280usize * 4;
+        for row in 0..4usize {
+            for col in 0..4usize {
+                let src = (row * 4 + col) * 4;
+                let dst = (20 + row) * stride + (10 + col) * 4;
+                assert_eq!(
+                    &fb[dst..dst + 4],
+                    &pixels[src..src + 4],
+                    "pixel ({col}, {row}) mismatch"
+                );
+            }
+        }
+        assert!(session.is_connected());
+        server.stop();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn active_session_forwards_pointer_and_keyboard_input() {
+    run_local(async {
+        let (server, _updates_tx, mut input_rx) = spawn_active_rdp_server(false).await;
+        let mut cfg = default_config(server.addr);
+        cfg.enable_nla = false;
+        let mut session = RdpSession::new(cfg);
+        session
+            .connect_with_timeout(PASSWORD, Duration::from_secs(15))
+            .await
+            .expect("pinned TLS active-stage connect should succeed");
+        assert!(session.supports_fastpath_input());
+
+        session
+            .send_input(&InputEvent::PointerMove { x: 100, y: 200 })
+            .await
+            .unwrap();
+        session
+            .send_input(&InputEvent::PointerButton {
+                button: 0,
+                pressed: true,
+                x: 120,
+                y: 220,
+            })
+            .await
+            .unwrap();
+        session
+            .send_input(&InputEvent::PointerButton {
+                button: 0,
+                pressed: false,
+                x: 120,
+                y: 220,
+            })
+            .await
+            .unwrap();
+        session
+            .send_input(&InputEvent::Scroll { dx: 0, dy: -1 })
+            .await
+            .unwrap();
+        session
+            .send_input(&InputEvent::Key {
+                keysym: 0xFFE3,
+                keycode: 0,
+                pressed: true,
+            })
+            .await
+            .unwrap();
+        session
+            .send_input(&InputEvent::Key {
+                keysym: 0xFF53,
+                keycode: 0,
+                pressed: true,
+            })
+            .await
+            .unwrap();
+        session
+            .send_input(&InputEvent::Key {
+                keysym: 0xFF53,
+                keycode: 0,
+                pressed: false,
+            })
+            .await
+            .unwrap();
+        session
+            .send_input(&InputEvent::Key {
+                keysym: 0xFFE3,
+                keycode: 0,
+                pressed: false,
+            })
+            .await
+            .unwrap();
+
+        match next_record(&mut input_rx).await {
+            RecordedInput::Mouse(MouseEvent::Move { x, y }) => {
+                assert_eq!((x, y), (100, 200));
+            }
+            other => panic!("expected first mouse move, got {other:?}"),
+        }
+        match next_record(&mut input_rx).await {
+            RecordedInput::Mouse(MouseEvent::Move { x, y }) => {
+                assert_eq!((x, y), (120, 220));
+            }
+            other => panic!("expected button mouse move, got {other:?}"),
+        }
+        match next_record(&mut input_rx).await {
+            RecordedInput::Mouse(MouseEvent::Button {
+                x,
+                y,
+                button,
+                pressed,
+            }) => {
+                assert_eq!((x, y), (120, 220));
+                assert_eq!(button, ServerMouseButton::Left);
+                assert!(pressed);
+            }
+            other => panic!("expected left button press, got {other:?}"),
+        }
+        match next_record(&mut input_rx).await {
+            RecordedInput::Mouse(MouseEvent::Button {
+                x,
+                y,
+                button,
+                pressed,
+            }) => {
+                assert_eq!((x, y), (120, 220));
+                assert_eq!(button, ServerMouseButton::Left);
+                assert!(!pressed);
+            }
+            other => panic!("expected left button release, got {other:?}"),
+        }
+        match next_record(&mut input_rx).await {
+            RecordedInput::Mouse(MouseEvent::VerticalScroll { value }) => {
+                assert_eq!(value, 1);
+            }
+            other => panic!("expected vertical scroll, got {other:?}"),
+        }
+        match next_record(&mut input_rx).await {
+            RecordedInput::Key(KeyboardEvent::Pressed {
+                code,
+                extended,
+                extended1,
+            }) => {
+                assert_eq!((code, extended, extended1), (0x1D, false, false));
+            }
+            other => panic!("expected Ctrl press, got {other:?}"),
+        }
+        match next_record(&mut input_rx).await {
+            RecordedInput::Key(KeyboardEvent::Pressed {
+                code,
+                extended,
+                extended1,
+            }) => {
+                assert_eq!((code, extended, extended1), (0x4D, true, false));
+            }
+            other => panic!("expected Right arrow press, got {other:?}"),
+        }
+        match next_record(&mut input_rx).await {
+            RecordedInput::Key(KeyboardEvent::Released {
+                code,
+                extended,
+                extended1,
+            }) => {
+                assert_eq!((code, extended, extended1), (0x4D, true, false));
+            }
+            other => panic!("expected Right arrow release, got {other:?}"),
+        }
+        match next_record(&mut input_rx).await {
+            RecordedInput::Key(KeyboardEvent::Released {
+                code,
+                extended,
+                extended1,
+            }) => {
+                assert_eq!((code, extended, extended1), (0x1D, false, false));
+            }
+            other => panic!("expected Ctrl release, got {other:?}"),
+        }
+
+        assert!(input_rx.try_recv().is_err());
+        session.release_all_input().await.unwrap();
         server.stop();
     })
     .await;

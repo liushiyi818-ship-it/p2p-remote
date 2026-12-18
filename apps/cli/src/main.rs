@@ -9,7 +9,7 @@ use pr_core::{CoreError, ProtocolKind};
 use pr_discovery::discover_lan;
 use pr_ffi::{DeviceProfile, DeviceStore};
 use pr_net::connect_tcp_with_timeout;
-use pr_rdp::{RdpConfig, RdpSession, DEFAULT_RDP_PORT};
+use pr_rdp::{RdpConfig, RdpSession, RdpSessionEvent, DEFAULT_RDP_PORT};
 use pr_ssh::{read_ssh_banner, SshAuth, SshClient, SshConfig, TunnelSpec, DEFAULT_SSH_PORT};
 use pr_vnc::{
     negotiate_rfb_3_8, Framebuffer, RsaAesServerKey, VncAuthConfig, VncConfig, VncCredentials,
@@ -76,9 +76,15 @@ enum Commands {
         /// 仅使用 TLS 安全层（禁用 NLA / CredSSP）
         #[arg(long)]
         no_nla: bool,
-        /// 连接/认证总超时（秒）
+        /// 收到指定数量图形更新后结束（0 = 仅连接与认证）
+        #[arg(long, default_value_t = 0)]
+        frames: u32,
+        /// 连接/认证/读取总超时（秒）
         #[arg(long, default_value_t = 15)]
         timeout_secs: u64,
+        /// 将最后一帧保存为 PPM(P6) 供目视核对
+        #[arg(long)]
+        dump_ppm: Option<PathBuf>,
     },
     /// 探测局域网标准 VNC（RFB 3.8）服务端版本与安全类型
     ProbeVnc {
@@ -440,6 +446,23 @@ fn save_ppm(path: &Path, fb: &Framebuffer) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn save_rgba_ppm(path: &Path, width: u16, height: u16, rgba: &[u8]) -> anyhow::Result<()> {
+    let expected = usize::from(width) * usize::from(height) * 4;
+    if rgba.len() < expected {
+        anyhow::bail!(
+            "framebuffer too small: {} bytes, expected {expected} for {width}x{height} RGBA",
+            rgba.len()
+        );
+    }
+    let mut out = Vec::with_capacity(32 + usize::from(width) * usize::from(height) * 3);
+    out.extend_from_slice(format!("P6\n{width} {height}\n255\n").as_bytes());
+    for pixel in rgba[..expected].chunks_exact(4) {
+        out.extend_from_slice(&pixel[..3]);
+    }
+    std::fs::write(path, out).with_context(|| format!("failed to write {}", path.display()))?;
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
@@ -488,7 +511,9 @@ async fn main() -> anyhow::Result<()> {
             password_env,
             tls_cert_sha256,
             no_nla,
+            frames,
             timeout_secs,
+            dump_ppm,
         } => {
             let password = std::env::var(&password_env)
                 .with_context(|| format!("failed to read RDP password env {password_env}"))?;
@@ -503,6 +528,7 @@ async fn main() -> anyhow::Result<()> {
                 %port,
                 %user,
                 nla = cfg.enable_nla,
+                frames,
                 "connecting RDP server"
             );
             let timeout = Duration::from_secs(timeout_secs.max(1));
@@ -525,6 +551,57 @@ async fn main() -> anyhow::Result<()> {
                 info.kerberos_authenticated
             );
             println!("RDP TLS cert SHA-256: {}", info.tls_server_cert_sha256);
+            if frames == 0 {
+                return Ok(());
+            }
+
+            let mut received = 0u32;
+            'frames: while received < frames {
+                let events = tokio::time::timeout(timeout, session.next_events())
+                    .await
+                    .with_context(|| {
+                        format!("timed out after {timeout_secs}s waiting for RDP session event")
+                    })??;
+                for event in events {
+                    match event {
+                        RdpSessionEvent::GraphicsUpdate { region } => {
+                            received += 1;
+                            println!(
+                                "Frame {received}/{frames}: region=({}, {}) {}x{}",
+                                region.left,
+                                region.top,
+                                region.width(),
+                                region.height()
+                            );
+                            if received >= frames {
+                                if let Some(path) = &dump_ppm {
+                                    let (width, height) = session
+                                        .framebuffer_dimensions()
+                                        .context("RDP framebuffer unavailable")?;
+                                    let fb = session
+                                        .framebuffer()
+                                        .context("RDP framebuffer unavailable")?;
+                                    save_rgba_ppm(path, width, height, fb)?;
+                                    println!("Saved last frame -> {}", path.display());
+                                }
+                                break 'frames;
+                            }
+                        }
+                        RdpSessionEvent::Terminate(reason) => anyhow::bail!(
+                            "RDP server terminated session after {received}/{frames} frame(s): {reason}"
+                        ),
+                        RdpSessionEvent::DeactivateAll => anyhow::bail!(
+                            "RDP server requested deactivation/reactivation (not yet supported)"
+                        ),
+                        RdpSessionEvent::LogonComplete => println!("RDP logon complete"),
+                        RdpSessionEvent::SessionId(id) => println!("RDP session id: {id}"),
+                        RdpSessionEvent::PointerDefault
+                        | RdpSessionEvent::PointerHidden
+                        | RdpSessionEvent::PointerPosition { .. }
+                        | RdpSessionEvent::PointerBitmap { .. } => {}
+                    }
+                }
+            }
         }
         Commands::ProbeVnc { host, port } => {
             let addr = resolve_addr(&host, port)?;
