@@ -106,6 +106,20 @@ impl Framebuffer {
         Ok(())
     }
 
+    /// 使用纯色 RGBA 填充指定矩形（用于 Tight `Fill` 子编码）。
+    pub fn fill_rect(&mut self, rect: RectangleHeader, rgba: [u8; 4]) -> Result<()> {
+        self.validate_rect(rect)?;
+        let stride = (self.width as usize) * 4;
+        for row in 0..(rect.height as usize) {
+            let row_start = ((rect.y as usize) + row) * stride + (rect.x as usize) * 4;
+            for col in 0..(rect.width as usize) {
+                let idx = row_start + col * 4;
+                self.pixels[idx..idx + 4].copy_from_slice(&rgba);
+            }
+        }
+        Ok(())
+    }
+
     fn validate_rect(&self, rect: RectangleHeader) -> Result<()> {
         let end_x = rect.x as u32 + rect.width as u32;
         let end_y = rect.y as u32 + rect.height as u32;
@@ -175,6 +189,21 @@ mod tests {
                 &data,
             )
             .is_err());
+
+        // Tight Fill 纯色填充
+        fb.fill_rect(
+            RectangleHeader {
+                x: 0,
+                y: 0,
+                width: 2,
+                height: 2,
+                encoding: VncEncoding::Tight as i32,
+            },
+            [10, 20, 30, 255],
+        )
+        .unwrap();
+        assert_eq!(fb.pixel_at(0, 0), Some([10, 20, 30, 255]));
+        assert_eq!(fb.pixel_at(1, 1), Some([10, 20, 30, 255]));
 
         // DesktopSize 重置
         fb.resize(4, 3);

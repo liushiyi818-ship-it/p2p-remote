@@ -4,6 +4,10 @@
 //!
 //! 本模块所有 DTO 均为平台无关、可序列化的值类型，避免暴露 Rust 内部生命周期或裸指针。
 
+pub mod device_store;
+
+pub use device_store::{DeviceProfile, DeviceStore};
+
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
