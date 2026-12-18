@@ -38,6 +38,7 @@ pub const MSG_CLIENT_CUT_TEXT: u8 = 6;
 
 // RFB 服务端到客户端消息类型
 pub const MSG_FRAMEBUFFER_UPDATE: u8 = 0;
+pub const MSG_SET_COLOUR_MAP_ENTRIES: u8 = 1;
 pub const MSG_BELL: u8 = 2;
 pub const MSG_SERVER_CUT_TEXT: u8 = 3;
 
@@ -335,6 +336,21 @@ pub async fn read_rectangle_header<R: AsyncRead + Unpin>(
     })
 }
 
+/// 读取并丢弃 `SetColourMapEntries` 载荷（在已读消息类型字节 `1` 之后调用）。
+///
+/// 客户端始终请求 `PixelFormat::rgba32_le()` 真彩色，因此该消息不需要保留；
+/// 返回 `(first_colour, num_colours)` 以便测试或诊断。
+pub async fn read_set_colour_map_entries<R: AsyncRead + Unpin>(
+    reader: &mut R,
+) -> Result<(u16, u16)> {
+    let _padding = reader.read_u8().await?;
+    let first_colour = reader.read_u16().await?;
+    let num_colours = reader.read_u16().await?;
+    let mut entries = vec![0u8; num_colours as usize * 6];
+    reader.read_exact(&mut entries).await?;
+    Ok((first_colour, num_colours))
+}
+
 /// 读取 `ServerCutText` 剪贴板文本载荷（在已读消息类型字节 `3` 之后调用）。
 pub async fn read_server_cut_text<R: AsyncRead + Unpin>(reader: &mut R) -> Result<String> {
     let mut pad = [0u8; 3];
@@ -572,11 +588,24 @@ where
     })
 }
 
+/// 解码器消息循环向调用方上报的 VNC 事件。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VncEvent {
+    /// 一个完整 `FramebufferUpdate` 已应用到帧缓冲（矩形依次给出，含 `DesktopSize`）。
+    FramebufferUpdated {
+        rectangles: Vec<RectangleHeader>,
+    },
+    Bell,
+    ClipboardText(String),
+}
+
 /// VNC 会话封装。
 #[derive(Debug)]
 pub struct VncSession {
     config: VncConfig,
     server_init: Option<VncServerInit>,
+    framebuffer: Option<Framebuffer>,
+    decoder: Option<VncDecoderState>,
 }
 
 impl VncSession {
@@ -584,6 +613,8 @@ impl VncSession {
         Self {
             config,
             server_init: None,
+            framebuffer: None,
+            decoder: None,
         }
     }
 
@@ -593,6 +624,10 @@ impl VncSession {
 
     pub fn server_init(&self) -> Option<&VncServerInit> {
         self.server_init.as_ref()
+    }
+
+    pub fn framebuffer(&self) -> Option<&Framebuffer> {
+        self.framebuffer.as_ref()
     }
 
     async fn apply_server_init<S>(
@@ -610,7 +645,11 @@ impl VncSession {
         let req = encode_framebuffer_update_request(false, 0, 0, init.width, init.height);
         stream.write_all(&req).await?;
         stream.flush().await?;
+        let decoder = VncDecoderState::new(PixelFormat::rgba32_le())?;
+        let framebuffer = Framebuffer::new(init.width, init.height);
         self.server_init = Some(init.clone());
+        self.framebuffer = Some(framebuffer);
+        self.decoder = Some(decoder);
         Ok(init)
     }
 
@@ -719,10 +758,93 @@ impl VncSession {
         Ok(transport)
     }
 
-    pub async fn connect(&mut self) -> Result<()> {
-        Err(CoreError::Unimplemented(
-            "RFB 3.8 Tight/ZRLE decoder loop pending M2-2 UI wiring",
-        ))
+    /// 读取并处理下一批服务端消息：更新帧缓冲并维护 Tight/ZRLE 持久化 zlib 流。
+    ///
+    /// 服务端正常关闭连接时返回 `Ok(None)`；未知消息类型或截断的报文返回错误。
+    pub async fn read_server_message<S>(&mut self, stream: &mut S) -> Result<Option<VncEvent>>
+    where
+        S: AsyncRead + Unpin,
+    {
+        loop {
+            let mut msg_type = [0u8; 1];
+            if stream.read(&mut msg_type).await? == 0 {
+                return Ok(None);
+            }
+            match msg_type[0] {
+                MSG_FRAMEBUFFER_UPDATE => {
+                    let fb = self.framebuffer.as_mut().ok_or_else(|| {
+                        CoreError::Protocol("VNC session handshake is not complete".into())
+                    })?;
+                    let decoder = self.decoder.as_mut().ok_or_else(|| {
+                        CoreError::Protocol("VNC session handshake is not complete".into())
+                    })?;
+                    let count = read_framebuffer_update_rect_count(stream).await? as usize;
+                    let mut rectangles = Vec::with_capacity(count);
+                    for _ in 0..count {
+                        rectangles
+                            .push(apply_next_rectangle_with_state(stream, fb, decoder).await?);
+                    }
+                    return Ok(Some(VncEvent::FramebufferUpdated { rectangles }));
+                }
+                MSG_SET_COLOUR_MAP_ENTRIES => {
+                    read_set_colour_map_entries(stream).await?;
+                }
+                MSG_BELL => return Ok(Some(VncEvent::Bell)),
+                MSG_SERVER_CUT_TEXT => {
+                    let text = read_server_cut_text(stream).await?;
+                    return Ok(Some(VncEvent::ClipboardText(text)));
+                }
+                other => {
+                    return Err(CoreError::Protocol(format!(
+                        "unknown VNC server message type: {other}"
+                    )));
+                }
+            }
+        }
+    }
+
+    /// 在已完成握手与 `ServerInit` 的流上运行 RFB 3.8 解码器消息循环，直到服务端关闭。
+    ///
+    /// 每完成一次 `FramebufferUpdate` 就发送下一条增量更新请求；若更新包含
+    /// `DesktopSize` 则改为非增量请求新尺寸。`on_event` 可在每次事件时读取帧缓冲。
+    pub async fn connect<S, F>(&mut self, stream: &mut S, mut on_event: F) -> Result<()>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+        F: FnMut(VncEvent, &Framebuffer) -> Result<()>,
+    {
+        if self.server_init.is_none() || self.framebuffer.is_none() || self.decoder.is_none() {
+            return Err(CoreError::Protocol(
+                "VNC session handshake is not complete".into(),
+            ));
+        }
+        loop {
+            let Some(event) = self.read_server_message(stream).await? else {
+                return Ok(());
+            };
+            let resized = matches!(
+                &event,
+                VncEvent::FramebufferUpdated { rectangles }
+                    if rectangles
+                        .iter()
+                        .any(|rect| rect.encoding == VncEncoding::DesktopSize as i32)
+            );
+            let is_update = matches!(event, VncEvent::FramebufferUpdated { .. });
+            if is_update {
+                let fb = self
+                    .framebuffer
+                    .as_ref()
+                    .ok_or_else(|| CoreError::Protocol("VNC framebuffer unavailable".into()))?;
+                let req =
+                    encode_framebuffer_update_request(!resized, 0, 0, fb.width(), fb.height());
+                stream.write_all(&req).await?;
+                stream.flush().await?;
+            }
+            let fb = self
+                .framebuffer
+                .as_ref()
+                .ok_or_else(|| CoreError::Protocol("VNC framebuffer unavailable".into()))?;
+            on_event(event, fb)?;
+        }
     }
 }
 
@@ -1396,6 +1518,233 @@ mod tests {
                 "unexpected error: {err:?}"
             );
             assert!(session.server_init().is_none());
+            srv.await.unwrap();
+        });
+    }
+
+    async fn serve_none_handshake(server: &mut tokio::io::DuplexStream, width: u16, height: u16) {
+        server.write_all(RFB_VERSION_3_8).await.unwrap();
+        let mut cver = [0u8; 12];
+        server.read_exact(&mut cver).await.unwrap();
+        assert_eq!(&cver, RFB_VERSION_3_8);
+        server
+            .write_all(&[1, VncSecurityType::None as u8])
+            .await
+            .unwrap();
+        assert_eq!(server.read_u8().await.unwrap(), VncSecurityType::None as u8);
+        server.write_u32(0).await.unwrap();
+        assert_eq!(server.read_u8().await.unwrap(), 1);
+        server.write_u16(width).await.unwrap();
+        server.write_u16(height).await.unwrap();
+        server
+            .write_all(&PixelFormat::rgba32_le().to_bytes())
+            .await
+            .unwrap();
+        let name = b"Loop";
+        server.write_u32(name.len() as u32).await.unwrap();
+        server.write_all(name).await.unwrap();
+    }
+
+    async fn read_client_init_and_request(server: &mut tokio::io::DuplexStream) -> [u8; 10] {
+        let mut pf_msg = [0u8; 20];
+        server.read_exact(&mut pf_msg).await.unwrap();
+        assert_eq!(pf_msg[0], MSG_SET_PIXEL_FORMAT);
+        let mut enc_hdr = [0u8; 4];
+        server.read_exact(&mut enc_hdr).await.unwrap();
+        assert_eq!(enc_hdr[0], MSG_SET_ENCODINGS);
+        let enc_count = u16::from_be_bytes([enc_hdr[2], enc_hdr[3]]) as usize;
+        let mut enc_body = vec![0u8; enc_count * 4];
+        server.read_exact(&mut enc_body).await.unwrap();
+        let mut req = [0u8; 10];
+        server.read_exact(&mut req).await.unwrap();
+        assert_eq!(req[0], MSG_FRAMEBUFFER_UPDATE_REQUEST);
+        req
+    }
+
+    async fn send_tight_fill(
+        server: &mut tokio::io::DuplexStream,
+        x: u16,
+        y: u16,
+        width: u16,
+        height: u16,
+        rgb: [u8; 3],
+    ) {
+        server
+            .write_all(&[MSG_FRAMEBUFFER_UPDATE, 0])
+            .await
+            .unwrap();
+        server.write_u16(1).await.unwrap();
+        server.write_u16(x).await.unwrap();
+        server.write_u16(y).await.unwrap();
+        server.write_u16(width).await.unwrap();
+        server.write_u16(height).await.unwrap();
+        server.write_i32(VncEncoding::Tight as i32).await.unwrap();
+        server.write_u8(0x80).await.unwrap();
+        server.write_all(&rgb).await.unwrap();
+    }
+
+    #[test]
+    fn vnc_decoder_loop_handles_updates_clipboard_bell_colourmap_and_resize() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let (mut client, mut server) = duplex(8192);
+            let srv = tokio::spawn(async move {
+                serve_none_handshake(&mut server, 640, 480).await;
+                let req = read_client_init_and_request(&mut server).await;
+                assert_eq!(req[1], 0);
+                assert_eq!(u16::from_be_bytes([req[6], req[7]]), 640);
+                assert_eq!(u16::from_be_bytes([req[8], req[9]]), 480);
+
+                server.write_u8(MSG_BELL).await.unwrap();
+                server.write_u8(MSG_SERVER_CUT_TEXT).await.unwrap();
+                server.write_all(&[0, 0, 0]).await.unwrap();
+                let clip = b"clip-loop";
+                server.write_u32(clip.len() as u32).await.unwrap();
+                server.write_all(clip).await.unwrap();
+
+                server.write_u8(MSG_SET_COLOUR_MAP_ENTRIES).await.unwrap();
+                server.write_u8(0).await.unwrap();
+                server.write_u16(0).await.unwrap();
+                server.write_u16(1).await.unwrap();
+                server.write_all(&[0, 255, 0, 0, 0, 0]).await.unwrap();
+
+                send_tight_fill(&mut server, 10, 20, 2, 2, [255, 0, 0]).await;
+                let mut req = [0u8; 10];
+                server.read_exact(&mut req).await.unwrap();
+                assert_eq!(req[0], MSG_FRAMEBUFFER_UPDATE_REQUEST);
+                assert_eq!(req[1], 1);
+                assert_eq!(u16::from_be_bytes([req[6], req[7]]), 640);
+                assert_eq!(u16::from_be_bytes([req[8], req[9]]), 480);
+
+                server
+                    .write_all(&[MSG_FRAMEBUFFER_UPDATE, 0])
+                    .await
+                    .unwrap();
+                server.write_u16(1).await.unwrap();
+                server.write_u16(0).await.unwrap();
+                server.write_u16(0).await.unwrap();
+                server.write_u16(800).await.unwrap();
+                server.write_u16(600).await.unwrap();
+                server
+                    .write_i32(VncEncoding::DesktopSize as i32)
+                    .await
+                    .unwrap();
+                server.read_exact(&mut req).await.unwrap();
+                assert_eq!(req[0], MSG_FRAMEBUFFER_UPDATE_REQUEST);
+                assert_eq!(req[1], 0);
+                assert_eq!(u16::from_be_bytes([req[6], req[7]]), 800);
+                assert_eq!(u16::from_be_bytes([req[8], req[9]]), 600);
+
+                send_tight_fill(&mut server, 0, 0, 2, 2, [0, 255, 0]).await;
+                server.read_exact(&mut req).await.unwrap();
+                assert_eq!(req[0], MSG_FRAMEBUFFER_UPDATE_REQUEST);
+                assert_eq!(req[1], 1);
+                assert_eq!(u16::from_be_bytes([req[6], req[7]]), 800);
+                assert_eq!(u16::from_be_bytes([req[8], req[9]]), 600);
+            });
+
+            let mut session = VncSession::new(VncConfig::lan_default("vnc-loop.local"));
+            session.handshake_none(&mut client).await.unwrap();
+            assert_eq!(session.framebuffer().unwrap().width(), 640);
+            let mut events = Vec::new();
+            let mut pixel_checks = Vec::new();
+            session
+                .connect(&mut client, |event, fb| {
+                    if matches!(&event, VncEvent::FramebufferUpdated { .. }) {
+                        pixel_checks.push((
+                            fb.width(),
+                            fb.height(),
+                            fb.pixel_at(10, 20),
+                            fb.pixel_at(0, 0),
+                        ));
+                    }
+                    events.push(event);
+                    Ok(())
+                })
+                .await
+                .unwrap();
+
+            assert_eq!(
+                events,
+                vec![
+                    VncEvent::Bell,
+                    VncEvent::ClipboardText("clip-loop".into()),
+                    VncEvent::FramebufferUpdated {
+                        rectangles: vec![RectangleHeader {
+                            x: 10,
+                            y: 20,
+                            width: 2,
+                            height: 2,
+                            encoding: VncEncoding::Tight as i32,
+                        }]
+                    },
+                    VncEvent::FramebufferUpdated {
+                        rectangles: vec![RectangleHeader {
+                            x: 0,
+                            y: 0,
+                            width: 800,
+                            height: 600,
+                            encoding: VncEncoding::DesktopSize as i32,
+                        }]
+                    },
+                    VncEvent::FramebufferUpdated {
+                        rectangles: vec![RectangleHeader {
+                            x: 0,
+                            y: 0,
+                            width: 2,
+                            height: 2,
+                            encoding: VncEncoding::Tight as i32,
+                        }]
+                    },
+                ]
+            );
+            assert_eq!(
+                pixel_checks,
+                vec![
+                    (640, 480, Some([255, 0, 0, 255]), Some([0, 0, 0, 0])),
+                    (800, 600, Some([0, 0, 0, 0]), Some([0, 0, 0, 0])),
+                    (800, 600, Some([0, 0, 0, 0]), Some([0, 255, 0, 255])),
+                ]
+            );
+            let fb = session.framebuffer().unwrap();
+            assert_eq!((fb.width(), fb.height()), (800, 600));
+            assert_eq!(fb.pixel_at(0, 0), Some([0, 255, 0, 255]));
+            srv.await.unwrap();
+        });
+    }
+
+    #[test]
+    fn vnc_decoder_loop_reports_incomplete_handshake_and_unknown_messages() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let (mut client, _server) = duplex(64);
+            let mut session = VncSession::new(VncConfig::lan_default("vnc-bad.local"));
+            let err = session
+                .connect(&mut client, |_, _| Ok(()))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&err, CoreError::Protocol(msg) if msg.contains("handshake is not complete")),
+                "unexpected error: {err:?}"
+            );
+
+            let (mut client, mut server) = duplex(1024);
+            let srv = tokio::spawn(async move {
+                serve_none_handshake(&mut server, 64, 64).await;
+                let _ = read_client_init_and_request(&mut server).await;
+                server.write_u8(0x7f).await.unwrap();
+                server.flush().await.unwrap();
+            });
+            let mut session = VncSession::new(VncConfig::lan_default("vnc-bad.local"));
+            session.handshake_none(&mut client).await.unwrap();
+            let err = session
+                .connect(&mut client, |_, _| Ok(()))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&err, CoreError::Protocol(msg) if msg.contains("unknown VNC server message type: 127")),
+                "unexpected error: {err:?}"
+            );
             srv.await.unwrap();
         });
     }
