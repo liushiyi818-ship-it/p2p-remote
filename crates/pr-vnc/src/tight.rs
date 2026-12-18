@@ -4,6 +4,9 @@ use flate2::{Decompress, FlushDecompress, Status};
 use pr_core::{CoreError, Result};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
+use crate::zrle::{assemble_pixel_value, scale_channel, validate_true_color_format};
+use crate::PixelFormat;
+
 /// VNC 认证（Security Type 2）将密码截断/补零到 8 字节，并反转每个字节的 bit 序。
 pub fn normalize_vnc_auth_key(password: &str) -> [u8; 8] {
     let mut key = [0u8; 8];
@@ -99,24 +102,80 @@ pub fn decode_compact_length(input: &[u8]) -> Result<(usize, usize)> {
     Ok((len, 3))
 }
 
+/// Tight `TPIXEL` 编解码器（按协商的 `PixelFormat` 解析）。
+///
+/// 规范：32bpp、depth=24 且红绿蓝均为 8-bit 时，TPIXEL 固定为 3 字节 `[R, G, B]`
+/// （与像素格式端序无关）；其他真彩格式下 TPIXEL 即完整 `PIXEL`（遵守端序与 shift/max）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TpixelCodec {
+    format: PixelFormat,
+    compact_rgb: bool,
+}
+
+impl TpixelCodec {
+    pub fn new(format: PixelFormat) -> Result<Self> {
+        validate_true_color_format(&format, "Tight")?;
+        let compact_rgb = format.bits_per_pixel == 32
+            && format.depth == 24
+            && format.red_max == 255
+            && format.green_max == 255
+            && format.blue_max == 255;
+        Ok(Self {
+            format,
+            compact_rgb,
+        })
+    }
+
+    pub fn tpixel_len(&self) -> usize {
+        if self.compact_rgb {
+            3
+        } else {
+            (self.format.bits_per_pixel / 8) as usize
+        }
+    }
+
+    /// 是否使用 3 字节 `[R, G, B]` 紧凑 TPIXEL。
+    pub fn is_compact_rgb(&self) -> bool {
+        self.compact_rgb
+    }
+
+    /// 解码一个 TPIXEL 为 `[R, G, B, 255]`。
+    pub fn decode_rgba(&self, bytes: &[u8]) -> [u8; 4] {
+        if self.compact_rgb {
+            return [bytes[0], bytes[1], bytes[2], 255];
+        }
+        let format = &self.format;
+        let value = assemble_pixel_value(format, bytes);
+        let r = (value >> format.red_shift) & format.red_max as u32;
+        let g = (value >> format.green_shift) & format.green_max as u32;
+        let b = (value >> format.blue_shift) & format.blue_max as u32;
+        [
+            scale_channel(r, format.red_max),
+            scale_channel(g, format.green_max),
+            scale_channel(b, format.blue_max),
+            255,
+        ]
+    }
+}
+
 /// Tight Basic 过滤器类型。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TightFilter {
-    /// 直接 RGB 像素（每像素 3 字节 `TPIXEL`）。
+    /// 直接像素值（TPIXEL 序列）。
     Copy,
-    /// 调色板索引（2 色为 1-bit 紧缩，其他为 1 字节索引）。
-    Palette(Vec<[u8; 3]>),
-    /// 梯度预测差分滤波（每像素 3 字节差分）。
+    /// 调色板索引（2 色为 1-bit 紧缩，其他为 1 字节索引）；调色板项已解码为 RGBA。
+    Palette(Vec<[u8; 4]>),
+    /// 梯度预测差分滤波（仅支持 3 字节 `[R, G, B]` 紧凑 TPIXEL）。
     Gradient,
 }
 
 impl TightFilter {
-    /// 计算给定矩形尺寸下解压后的预期字节数。
-    pub fn uncompressed_len(&self, width: u16, height: u16) -> usize {
+    /// 计算给定矩形尺寸与 TPIXEL 宽度下解压后的预期字节数。
+    pub fn uncompressed_len(&self, tpixel_len: usize, width: u16, height: u16) -> usize {
         let w = width as usize;
         let h = height as usize;
         let row_bytes = match self {
-            TightFilter::Copy | TightFilter::Gradient => w * 3,
+            TightFilter::Copy | TightFilter::Gradient => w * tpixel_len,
             TightFilter::Palette(colors) if colors.len() == 2 => w.div_ceil(8),
             TightFilter::Palette(_) => w,
         };
@@ -235,6 +294,7 @@ pub async fn read_compact_length<R: AsyncRead + Unpin>(reader: &mut R) -> Result
 pub async fn read_tight_filter<R: AsyncRead + Unpin>(
     reader: &mut R,
     explicit_filter: bool,
+    codec: &TpixelCodec,
 ) -> Result<TightFilter> {
     if !explicit_filter {
         return Ok(TightFilter::Copy);
@@ -244,9 +304,13 @@ pub async fn read_tight_filter<R: AsyncRead + Unpin>(
         0 => Ok(TightFilter::Copy),
         1 => {
             let num_colors = (reader.read_u8().await? as usize) + 1;
-            let mut raw = vec![0u8; num_colors * 3];
-            reader.read_exact(&mut raw).await?;
-            let colors = raw.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect();
+            let tpixel_len = codec.tpixel_len();
+            let mut px = vec![0u8; tpixel_len];
+            let mut colors = Vec::with_capacity(num_colors);
+            for _ in 0..num_colors {
+                reader.read_exact(&mut px).await?;
+                colors.push(codec.decode_rgba(&px));
+            }
             Ok(TightFilter::Palette(colors))
         }
         2 => Ok(TightFilter::Gradient),
@@ -259,11 +323,13 @@ pub async fn read_tight_filter<R: AsyncRead + Unpin>(
 /// 将解压后的 Tight Basic 载荷转换为 RGBA32 像素字节数组（每像素 4 字节）。
 pub fn decode_tight_basic_to_rgba(
     filter: &TightFilter,
+    codec: &TpixelCodec,
     width: u16,
     height: u16,
     raw: &[u8],
 ) -> Result<Vec<u8>> {
-    let expected = filter.uncompressed_len(width, height);
+    let tpixel_len = codec.tpixel_len();
+    let expected = filter.uncompressed_len(tpixel_len, width, height);
     if raw.len() != expected {
         return Err(CoreError::Protocol(format!(
             "Tight Basic raw size mismatch: expected {expected}, got {}",
@@ -276,8 +342,8 @@ pub fn decode_tight_basic_to_rgba(
 
     match filter {
         TightFilter::Copy => {
-            for px in raw.chunks_exact(3) {
-                rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
+            for px in raw.chunks_exact(tpixel_len) {
+                rgba.extend_from_slice(&codec.decode_rgba(px));
             }
         }
         TightFilter::Palette(colors) => {
@@ -290,8 +356,7 @@ pub fn decode_tight_basic_to_rgba(
                     let row = &raw[y * row_bytes..(y + 1) * row_bytes];
                     for x in 0..w {
                         let bit = (row[x / 8] >> (7 - (x % 8))) & 1;
-                        let c = colors[bit as usize];
-                        rgba.extend_from_slice(&[c[0], c[1], c[2], 255]);
+                        rgba.extend_from_slice(&colors[bit as usize]);
                     }
                 }
             } else {
@@ -302,11 +367,16 @@ pub fn decode_tight_basic_to_rgba(
                             colors.len()
                         ))
                     })?;
-                    rgba.extend_from_slice(&[c[0], c[1], c[2], 255]);
+                    rgba.extend_from_slice(c);
                 }
             }
         }
         TightFilter::Gradient => {
+            if !codec.is_compact_rgb() {
+                return Err(CoreError::Unimplemented(
+                    "Tight Gradient filter requires 32bpp depth-24 8-bit true-color format",
+                ));
+            }
             let mut prev_row = vec![0u8; w * 3];
             let mut curr_row = vec![0u8; w * 3];
             for y in 0..h {
@@ -428,26 +498,125 @@ mod tests {
         assert_eq!(out3, payload3);
     }
 
+    fn rgb565_le() -> PixelFormat {
+        PixelFormat {
+            bits_per_pixel: 16,
+            depth: 16,
+            big_endian: false,
+            true_color: true,
+            red_max: 31,
+            green_max: 63,
+            blue_max: 31,
+            red_shift: 11,
+            green_shift: 5,
+            blue_shift: 0,
+        }
+    }
+
+    #[test]
+    fn tpixel_codec_follows_pixel_format() {
+        // 32bpp depth-24 8-bit：紧凑 3 字节 [R,G,B]，与端序无关
+        let le = TpixelCodec::new(PixelFormat::rgba32_le()).unwrap();
+        assert!(le.is_compact_rgb());
+        assert_eq!(le.tpixel_len(), 3);
+        assert_eq!(le.decode_rgba(&[10, 20, 30]), [10, 20, 30, 255]);
+
+        let mut be_format = PixelFormat::rgba32_le();
+        be_format.big_endian = true;
+        let be = TpixelCodec::new(be_format).unwrap();
+        assert!(be.is_compact_rgb());
+        assert_eq!(be.tpixel_len(), 3);
+        assert_eq!(be.decode_rgba(&[10, 20, 30]), [10, 20, 30, 255]);
+
+        // 16bpp RGB565：非紧凑，按端序与 shift 解码完整 PIXEL
+        let le565 = TpixelCodec::new(rgb565_le()).unwrap();
+        assert!(!le565.is_compact_rgb());
+        assert_eq!(le565.tpixel_len(), 2);
+        assert_eq!(le565.decode_rgba(&[0x1F, 0xF8]), [255, 0, 255, 255]);
+        assert_eq!(le565.decode_rgba(&[0x00, 0xF8]), [255, 0, 0, 255]);
+
+        let mut be565_format = rgb565_le();
+        be565_format.big_endian = true;
+        let be565 = TpixelCodec::new(be565_format).unwrap();
+        assert_eq!(be565.tpixel_len(), 2);
+        assert_eq!(be565.decode_rgba(&[0xF8, 0x1F]), [255, 0, 255, 255]);
+
+        // 32bpp depth-30（RGB 10-bit）：不是紧凑 3 字节，回落到完整 4 字节 PIXEL
+        let depth30 = PixelFormat {
+            bits_per_pixel: 32,
+            depth: 30,
+            big_endian: false,
+            true_color: true,
+            red_max: 1023,
+            green_max: 1023,
+            blue_max: 1023,
+            red_shift: 20,
+            green_shift: 10,
+            blue_shift: 0,
+        };
+        let codec30 = TpixelCodec::new(depth30).unwrap();
+        assert!(!codec30.is_compact_rgb());
+        assert_eq!(codec30.tpixel_len(), 4);
+        assert_eq!(
+            codec30.decode_rgba(&[0xFF, 0xFF, 0xFF, 0x3F]),
+            [255, 255, 255, 255]
+        );
+        assert_eq!(
+            codec30.decode_rgba(&[0x00, 0x00, 0xF0, 0x3F]),
+            [255, 0, 0, 255]
+        );
+
+        // 非真彩格式被拒绝
+        let mut indexed = rgb565_le();
+        indexed.true_color = false;
+        assert!(TpixelCodec::new(indexed).is_err());
+    }
+
     #[test]
     fn tight_basic_filters_decode_to_rgba() {
+        let codec = TpixelCodec::new(PixelFormat::rgba32_le()).unwrap();
+
         // Copy
         let copy =
-            decode_tight_basic_to_rgba(&TightFilter::Copy, 2, 1, &[1, 2, 3, 4, 5, 6]).unwrap();
+            decode_tight_basic_to_rgba(&TightFilter::Copy, &codec, 2, 1, &[1, 2, 3, 4, 5, 6])
+                .unwrap();
         assert_eq!(copy, vec![1, 2, 3, 255, 4, 5, 6, 255]);
 
         // 2 色 1-bit 调色板（每行 1 字节，MSB 在左）
-        let pal2 = TightFilter::Palette(vec![[0, 0, 0], [255, 0, 0]]);
-        let p2 = decode_tight_basic_to_rgba(&pal2, 3, 1, &[0b1010_0000]).unwrap();
+        let pal2 = TightFilter::Palette(vec![[0, 0, 0, 255], [255, 0, 0, 255]]);
+        let p2 = decode_tight_basic_to_rgba(&pal2, &codec, 3, 1, &[0b1010_0000]).unwrap();
         assert_eq!(p2, vec![255, 0, 0, 255, 0, 0, 0, 255, 255, 0, 0, 255]);
 
         // 3 色 8-bit 索引调色板
-        let pal3 = TightFilter::Palette(vec![[1, 0, 0], [0, 2, 0], [0, 0, 3]]);
-        let p3 = decode_tight_basic_to_rgba(&pal3, 3, 1, &[2, 0, 1]).unwrap();
+        let pal3 = TightFilter::Palette(vec![[1, 0, 0, 255], [0, 2, 0, 255], [0, 0, 3, 255]]);
+        let p3 = decode_tight_basic_to_rgba(&pal3, &codec, 3, 1, &[2, 0, 1]).unwrap();
         assert_eq!(p3, vec![0, 0, 3, 255, 1, 0, 0, 255, 0, 2, 0, 255]);
 
         // Gradient：原图 2x1 为 (10,20,30) 和 (15,25,35)，差分应为 (10,20,30) 和 (5,5,5)
-        let grad = decode_tight_basic_to_rgba(&TightFilter::Gradient, 2, 1, &[10, 20, 30, 5, 5, 5])
-            .unwrap();
+        let grad = decode_tight_basic_to_rgba(
+            &TightFilter::Gradient,
+            &codec,
+            2,
+            1,
+            &[10, 20, 30, 5, 5, 5],
+        )
+        .unwrap();
         assert_eq!(grad, vec![10, 20, 30, 255, 15, 25, 35, 255]);
+    }
+
+    #[test]
+    fn tight_basic_non_compact_tpixel_and_gradient_rejection() {
+        let codec = TpixelCodec::new(rgb565_le()).unwrap();
+
+        // RGB565 Copy：红 0xF800 -> [0x00,0xF8]，蓝 0x001F -> [0x1F,0x00]
+        let copy =
+            decode_tight_basic_to_rgba(&TightFilter::Copy, &codec, 2, 1, &[0x00, 0xF8, 0x1F, 0x00])
+                .unwrap();
+        assert_eq!(copy, vec![255, 0, 0, 255, 0, 0, 255, 255]);
+
+        // 非紧凑格式下 Gradient 返回 Unimplemented
+        let err = decode_tight_basic_to_rgba(&TightFilter::Gradient, &codec, 1, 1, &[0x00, 0xF8])
+            .unwrap_err();
+        assert!(matches!(err, CoreError::Unimplemented(_)));
     }
 }

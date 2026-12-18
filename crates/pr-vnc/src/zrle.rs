@@ -22,46 +22,8 @@ pub struct CpixelCodec {
 
 impl CpixelCodec {
     pub fn new(format: PixelFormat) -> Result<Self> {
-        if !format.true_color {
-            return Err(CoreError::Protocol(
-                "ZRLE requires a true-color pixel format".into(),
-            ));
-        }
+        let color_mask = validate_true_color_format(&format, "ZRLE")?;
         let bpp = format.bits_per_pixel;
-        if !matches!(bpp, 8 | 16 | 32) {
-            return Err(CoreError::Protocol(format!(
-                "unsupported ZRLE bits-per-pixel: {bpp}"
-            )));
-        }
-        for (name, max, shift) in [
-            ("red", format.red_max, format.red_shift),
-            ("green", format.green_max, format.green_shift),
-            ("blue", format.blue_max, format.blue_shift),
-        ] {
-            if max == 0 {
-                return Err(CoreError::Protocol(format!(
-                    "ZRLE {name}-max must be non-zero"
-                )));
-            }
-            if shift >= bpp {
-                return Err(CoreError::Protocol(format!(
-                    "ZRLE {name}-shift {shift} out of range for {bpp} bpp"
-                )));
-            }
-        }
-        let color_mask = ((format.red_max as u32) << format.red_shift)
-            | ((format.green_max as u32) << format.green_shift)
-            | ((format.blue_max as u32) << format.blue_shift);
-        let limit = if bpp == 32 {
-            u32::MAX
-        } else {
-            (1u32 << bpp) - 1
-        };
-        if color_mask & !limit != 0 {
-            return Err(CoreError::Protocol(
-                "ZRLE color channels exceed bits-per-pixel".into(),
-            ));
-        }
 
         let mut cpixel_len = (bpp / 8) as usize;
         let mut compact_low = false;
@@ -117,24 +79,72 @@ impl CpixelCodec {
                     u32::from_le_bytes([0, bytes[0], bytes[1], bytes[2]])
                 }
             }
-            _ => {
-                let mut v = 0u32;
-                if be {
-                    for &b in bytes {
-                        v = (v << 8) | b as u32;
-                    }
-                } else {
-                    for (i, &b) in bytes.iter().enumerate() {
-                        v |= (b as u32) << (8 * i);
-                    }
-                }
-                v
-            }
+            _ => assemble_pixel_value(&self.format, bytes),
         }
     }
 }
 
-fn scale_channel(value: u32, max: u16) -> u8 {
+/// 校验 Tight / ZRLE 所需的真彩像素格式，返回红绿蓝位域并集掩码。
+pub(crate) fn validate_true_color_format(format: &PixelFormat, label: &str) -> Result<u32> {
+    if !format.true_color {
+        return Err(CoreError::Protocol(format!(
+            "{label} requires a true-color pixel format"
+        )));
+    }
+    let bpp = format.bits_per_pixel;
+    if !matches!(bpp, 8 | 16 | 32) {
+        return Err(CoreError::Protocol(format!(
+            "unsupported {label} bits-per-pixel: {bpp}"
+        )));
+    }
+    for (name, max, shift) in [
+        ("red", format.red_max, format.red_shift),
+        ("green", format.green_max, format.green_shift),
+        ("blue", format.blue_max, format.blue_shift),
+    ] {
+        if max == 0 {
+            return Err(CoreError::Protocol(format!(
+                "{label} {name}-max must be non-zero"
+            )));
+        }
+        if shift >= bpp {
+            return Err(CoreError::Protocol(format!(
+                "{label} {name}-shift {shift} out of range for {bpp} bpp"
+            )));
+        }
+    }
+    let color_mask = ((format.red_max as u32) << format.red_shift)
+        | ((format.green_max as u32) << format.green_shift)
+        | ((format.blue_max as u32) << format.blue_shift);
+    let limit = if bpp == 32 {
+        u32::MAX
+    } else {
+        (1u32 << bpp) - 1
+    };
+    if color_mask & !limit != 0 {
+        return Err(CoreError::Protocol(format!(
+            "{label} color channels exceed bits-per-pixel"
+        )));
+    }
+    Ok(color_mask)
+}
+
+/// 按协商像素格式的端序把完整 PIXEL 字节拼装为像素值。
+pub(crate) fn assemble_pixel_value(format: &PixelFormat, bytes: &[u8]) -> u32 {
+    let mut value = 0u32;
+    if format.big_endian {
+        for &b in bytes {
+            value = (value << 8) | b as u32;
+        }
+    } else {
+        for (i, &b) in bytes.iter().enumerate() {
+            value |= (b as u32) << (8 * i);
+        }
+    }
+    value
+}
+
+pub(crate) fn scale_channel(value: u32, max: u16) -> u8 {
     if max == 255 {
         value as u8
     } else {

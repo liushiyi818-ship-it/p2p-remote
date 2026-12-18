@@ -320,19 +320,21 @@ pub async fn read_server_cut_text<R: AsyncRead + Unpin>(reader: &mut R) -> Resul
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
-/// 跨矩形持久化的 VNC 矩形解码状态：Tight 4 条 zlib 流 + ZRLE 单条 zlib 流。
+/// 跨矩形持久化的 VNC 矩形解码状态：Tight 4 条 zlib 流 + ZRLE 单条 zlib 流，以及协商像素格式对应的 TPIXEL 编解码器。
 #[derive(Debug)]
 pub struct VncDecoderState {
     tight: TightDecoderState,
     zrle: ZrleDecoderState,
+    tpixel: tight::TpixelCodec,
 }
 
 impl VncDecoderState {
-    /// 按协商像素格式创建解码状态（ZRLE 的 CPIXEL 依据该格式解析）。
+    /// 按协商像素格式创建解码状态（Tight TPIXEL 与 ZRLE CPIXEL 均依据该格式解析）。
     pub fn new(pixel_format: PixelFormat) -> Result<Self> {
         Ok(Self {
             tight: TightDecoderState::new(),
             zrle: ZrleDecoderState::new(pixel_format)?,
+            tpixel: tight::TpixelCodec::new(pixel_format)?,
         })
     }
 }
@@ -340,7 +342,7 @@ impl VncDecoderState {
 impl Default for VncDecoderState {
     fn default() -> Self {
         Self::new(PixelFormat::rgba32_le())
-            .expect("PixelFormat::rgba32_le is a valid ZRLE true-color format")
+            .expect("PixelFormat::rgba32_le is a valid true-color format")
     }
 }
 
@@ -359,8 +361,10 @@ pub async fn apply_next_rectangle_with_tight<R: AsyncRead + Unpin>(
     fb: &mut Framebuffer,
     tight_state: &mut tight::TightDecoderState,
 ) -> Result<RectangleHeader> {
-    let mut zrle_state = zrle::ZrleDecoderState::new(PixelFormat::rgba32_le())?;
-    apply_next_rectangle_inner(reader, fb, tight_state, &mut zrle_state).await
+    let format = PixelFormat::rgba32_le();
+    let mut zrle_state = zrle::ZrleDecoderState::new(format)?;
+    let tpixel = tight::TpixelCodec::new(format)?;
+    apply_next_rectangle_inner(reader, fb, tight_state, &mut zrle_state, &tpixel).await
 }
 
 /// 读取并应用一条 `FramebufferUpdate` 矩形，复用 `VncDecoderState` 中的 Tight / ZRLE 持久化 zlib 流。
@@ -369,7 +373,7 @@ pub async fn apply_next_rectangle_with_state<R: AsyncRead + Unpin>(
     fb: &mut Framebuffer,
     state: &mut VncDecoderState,
 ) -> Result<RectangleHeader> {
-    apply_next_rectangle_inner(reader, fb, &mut state.tight, &mut state.zrle).await
+    apply_next_rectangle_inner(reader, fb, &mut state.tight, &mut state.zrle, &state.tpixel).await
 }
 
 async fn apply_next_rectangle_inner<R: AsyncRead + Unpin>(
@@ -377,6 +381,7 @@ async fn apply_next_rectangle_inner<R: AsyncRead + Unpin>(
     fb: &mut Framebuffer,
     tight_state: &mut tight::TightDecoderState,
     zrle_state: &mut zrle::ZrleDecoderState,
+    tpixel: &tight::TpixelCodec,
 ) -> Result<RectangleHeader> {
     let rect = read_rectangle_header(reader).await?;
     if rect.encoding == VncEncoding::Raw as i32 {
@@ -391,20 +396,23 @@ async fn apply_next_rectangle_inner<R: AsyncRead + Unpin>(
     } else if rect.encoding == VncEncoding::Tight as i32 {
         let control = reader.read_u8().await?;
         let (reset_mask, sub) = tight::parse_tight_control(control)?;
+        // 规范要求：控制字节低 4 位的 zlib 流重置掩码对所有子编码生效（Fill/Basic/JPEG 均需重置）。
+        tight_state.apply_reset_mask(reset_mask);
         match sub {
             tight::TightSubEncoding::Fill => {
-                let mut rgb = [0u8; 3];
-                reader.read_exact(&mut rgb).await?;
-                fb.fill_rect(rect, [rgb[0], rgb[1], rgb[2], 255])?;
+                let mut px = [0u8; 4];
+                let raw = &mut px[..tpixel.tpixel_len()];
+                reader.read_exact(raw).await?;
+                fb.fill_rect(rect, tpixel.decode_rgba(raw))?;
             }
             tight::TightSubEncoding::Basic {
                 stream_id,
                 explicit_filter,
             } => {
-                let filter = tight::read_tight_filter(reader, explicit_filter).await?;
-                let expected_len = filter.uncompressed_len(rect.width, rect.height);
+                let filter = tight::read_tight_filter(reader, explicit_filter, tpixel).await?;
+                let expected_len =
+                    filter.uncompressed_len(tpixel.tpixel_len(), rect.width, rect.height);
                 let raw = if expected_len < 12 {
-                    tight_state.apply_reset_mask(reset_mask);
                     let mut buf = vec![0u8; expected_len];
                     reader.read_exact(&mut buf).await?;
                     buf
@@ -412,10 +420,15 @@ async fn apply_next_rectangle_inner<R: AsyncRead + Unpin>(
                     let comp_len = tight::read_compact_length(reader).await?;
                     let mut comp = vec![0u8; comp_len];
                     reader.read_exact(&mut comp).await?;
-                    tight_state.decompress(stream_id, reset_mask, &comp, expected_len)?
+                    tight_state.decompress(stream_id, 0, &comp, expected_len)?
                 };
-                let rgba =
-                    tight::decode_tight_basic_to_rgba(&filter, rect.width, rect.height, &raw)?;
+                let rgba = tight::decode_tight_basic_to_rgba(
+                    &filter,
+                    tpixel,
+                    rect.width,
+                    rect.height,
+                    &raw,
+                )?;
                 fb.apply_raw_rect(rect, &rgba)?;
             }
             tight::TightSubEncoding::Jpeg => {
@@ -864,6 +877,85 @@ mod tests {
                 .unwrap();
             assert_eq!(fb.pixel_at(0, 3), Some([7, 8, 9, 255]));
             assert_eq!(fb.pixel_at(3, 3), Some([7, 8, 9, 255]));
+
+            srv.await.unwrap();
+        });
+    }
+
+    #[test]
+    fn apply_next_rectangle_handles_tight_non_compact_pixel_format() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let (mut client, mut server) = duplex(1024);
+            let srv = tokio::spawn(async move {
+                // 1) Fill：RGB565 LE 2 字节 TPIXEL 0xF800（红）
+                server.write_u16(0).await.unwrap();
+                server.write_u16(0).await.unwrap();
+                server.write_u16(2).await.unwrap();
+                server.write_u16(2).await.unwrap();
+                server.write_i32(VncEncoding::Tight as i32).await.unwrap();
+                server.write_u8(0x80).await.unwrap();
+                server.write_all(&[0x00, 0xF8]).await.unwrap();
+
+                // 2) Copy 3x1（6 字节 < 12，明文）：绿 0x07E0、蓝 0x001F、红 0xF800
+                server.write_u16(0).await.unwrap();
+                server.write_u16(2).await.unwrap();
+                server.write_u16(3).await.unwrap();
+                server.write_u16(1).await.unwrap();
+                server.write_i32(VncEncoding::Tight as i32).await.unwrap();
+                server.write_u8(0x00).await.unwrap();
+                server
+                    .write_all(&[0xE0, 0x07, 0x1F, 0x00, 0x00, 0xF8])
+                    .await
+                    .unwrap();
+
+                // 3) 2 色调色板（1 字节索引 < 12，明文）：白 0xFFFF / 黑 0x0000
+                server.write_u16(0).await.unwrap();
+                server.write_u16(3).await.unwrap();
+                server.write_u16(4).await.unwrap();
+                server.write_u16(1).await.unwrap();
+                server.write_i32(VncEncoding::Tight as i32).await.unwrap();
+                server.write_u8(0x40).await.unwrap(); // Basic, explicit filter, stream 0
+                server.write_u8(1).await.unwrap(); // Palette filter
+                server.write_u8(1).await.unwrap(); // num_colors - 1 => 2 colors
+                server.write_all(&[0xFF, 0xFF, 0x00, 0x00]).await.unwrap();
+                server.write_u8(0b0110_0000).await.unwrap();
+            });
+
+            let rgb565_le = PixelFormat {
+                bits_per_pixel: 16,
+                depth: 16,
+                big_endian: false,
+                true_color: true,
+                red_max: 31,
+                green_max: 63,
+                blue_max: 31,
+                red_shift: 11,
+                green_shift: 5,
+                blue_shift: 0,
+            };
+            let mut fb = Framebuffer::new(4, 4);
+            let mut state = VncDecoderState::new(rgb565_le).unwrap();
+
+            apply_next_rectangle_with_state(&mut client, &mut fb, &mut state)
+                .await
+                .unwrap();
+            assert_eq!(fb.pixel_at(1, 1), Some([255, 0, 0, 255]));
+
+            apply_next_rectangle_with_state(&mut client, &mut fb, &mut state)
+                .await
+                .unwrap();
+            assert_eq!(fb.pixel_at(0, 2), Some([0, 255, 0, 255]));
+            assert_eq!(fb.pixel_at(1, 2), Some([0, 0, 255, 255]));
+            assert_eq!(fb.pixel_at(2, 2), Some([255, 0, 0, 255]));
+
+            apply_next_rectangle_with_state(&mut client, &mut fb, &mut state)
+                .await
+                .unwrap();
+            assert_eq!(fb.pixel_at(0, 3), Some([255, 255, 255, 255]));
+            assert_eq!(fb.pixel_at(1, 3), Some([0, 0, 0, 255]));
+            assert_eq!(fb.pixel_at(2, 3), Some([0, 0, 0, 255]));
+            assert_eq!(fb.pixel_at(3, 3), Some([255, 255, 255, 255]));
 
             srv.await.unwrap();
         });
