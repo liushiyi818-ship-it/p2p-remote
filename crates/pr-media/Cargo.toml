@@ -7,8 +7,6 @@ rust-version.workspace = true
 
 [dependencies]
 pr-core.workspace = true
-bytes.workspace = true
 aes.workspace = true
 hmac.workspace = true
 sha1.workspace = true
-tracing.workspace = true

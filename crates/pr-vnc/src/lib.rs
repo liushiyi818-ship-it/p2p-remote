@@ -4,6 +4,7 @@
 //! 本模块实现完整的 RFB 3.8 握手、初始化及常用客户端/服务端消息编解码。
 
 pub mod framebuffer;
+pub mod tight;
 
 pub use framebuffer::Framebuffer;
 

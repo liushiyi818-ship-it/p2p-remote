@@ -48,7 +48,6 @@ clap = { version = "4", features = ["derive"] }
 
 # Crypto (MIT/Apache-2.0)
 aes = "0.8"
-cbc = "0.1"
 sha1 = "0.10"
 sha2 = "0.10"
 hmac = "0.12"

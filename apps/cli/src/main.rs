@@ -6,7 +6,7 @@ use anyhow::Context;
 use clap::{Parser, Subcommand};
 use pr_apple::perform_handshake;
 use pr_discovery::discover_lan;
-use pr_net::connect_tcp;
+use pr_net::connect_tcp_with_timeout;
 use pr_rdp::{RdpConfig, RdpSession, DEFAULT_RDP_PORT};
 use pr_ssh::{read_ssh_banner, DEFAULT_SSH_PORT};
 use pr_vnc::{negotiate_rfb_3_8, VncConfig, DEFAULT_VNC_PORT};
@@ -98,7 +98,7 @@ async fn main() -> anyhow::Result<()> {
         } => {
             let addr = resolve_addr(&host, port)?;
             info!(%host, %addr, ?user, ?known_hosts, h264_only, "connecting over LAN TCP");
-            let mut stream = connect_tcp(addr).await?;
+            let mut stream = connect_tcp_with_timeout(addr, Duration::from_secs(5)).await?;
             let hs = perform_handshake(&mut stream).await?;
             println!(
                 "Handshake OK -> server={}.{:03}, negotiated={}.{:03}, security={:?}",
@@ -115,7 +115,7 @@ async fn main() -> anyhow::Result<()> {
         Commands::ProbeRdp { host, user, port } => {
             let addr = resolve_addr(&host, port)?;
             info!(%host, %addr, %user, "probing RDP X.224 negotiation");
-            let mut stream = connect_tcp(addr).await?;
+            let mut stream = connect_tcp_with_timeout(addr, Duration::from_secs(5)).await?;
             let cfg = RdpConfig::win11_default(&host, &user);
             let mut session = RdpSession::new(cfg);
             let protocol = session.negotiate_on_stream(&mut stream).await?;
@@ -124,7 +124,7 @@ async fn main() -> anyhow::Result<()> {
         Commands::ProbeVnc { host, port } => {
             let addr = resolve_addr(&host, port)?;
             info!(%host, %addr, "probing VNC RFB 3.8 handshake");
-            let mut stream = connect_tcp(addr).await?;
+            let mut stream = connect_tcp_with_timeout(addr, Duration::from_secs(5)).await?;
             let cfg = VncConfig::lan_default(&host);
             let sec = negotiate_rfb_3_8(&mut stream, &cfg.preferred_security).await?;
             println!("VNC Probe OK -> {host}:{port}, selected_security={sec:?}");
@@ -132,7 +132,7 @@ async fn main() -> anyhow::Result<()> {
         Commands::ProbeSsh { host, port } => {
             let addr = resolve_addr(&host, port)?;
             info!(%host, %addr, "probing SSH server banner");
-            let mut stream = connect_tcp(addr).await?;
+            let mut stream = connect_tcp_with_timeout(addr, Duration::from_secs(5)).await?;
             let banner = read_ssh_banner(&mut stream).await?;
             println!("SSH Probe OK -> {host}:{port}, banner={banner}");
         }
