@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use pr_core::{CoreError, Result};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -21,6 +22,7 @@ const FRAME_DATA: u8 = 2;
 const FRAME_CLOSE: u8 = 3;
 const FRAME_HEADER_LEN: usize = 5;
 const MAX_TCP_FRAME_LEN: usize = 1024 * 1024;
+const TARGET_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// TCP 中继上的长度前缀成帧传输（通常通过 [`TunnelTransport::from_tcp`] 创建）。
 pub struct TcpMessageTransport {
@@ -201,7 +203,6 @@ async fn handle_guest_connection(
             match reader.read(&mut buf).await {
                 Ok(0) | Err(_) => {
                     let _ = read_transport.send_frame(&frame_close(id)).await;
-                    read_streams.remove(id);
                     break;
                 }
                 Ok(n) => {
@@ -218,13 +219,21 @@ async fn handle_guest_connection(
         }
     });
 
+    let mut write_failed = false;
     while let Some(data) = rx.recv().await {
         if writer.write_all(&data).await.is_err() {
+            write_failed = true;
             break;
         }
     }
-    let _ = writer.shutdown().await;
-    read_task.abort();
+    if write_failed {
+        read_task.abort();
+        let _ = transport.send_frame(&frame_close(id)).await;
+        let _ = writer.shutdown().await;
+    } else {
+        let _ = writer.shutdown().await;
+        let _ = read_task.await;
+    }
     streams.remove(id);
 }
 
@@ -264,9 +273,14 @@ pub async fn run_host_tunnel(transport: TunnelTransport, target: SocketAddr) -> 
                 let transport = transport.clone();
                 let streams = streams.clone();
                 tokio::spawn(async move {
-                    let stream = match TcpStream::connect(target).await {
-                        Ok(stream) => stream,
-                        Err(_) => {
+                    let stream = match tokio::time::timeout(
+                        TARGET_CONNECT_TIMEOUT,
+                        TcpStream::connect(target),
+                    )
+                    .await
+                    {
+                        Ok(Ok(stream)) => stream,
+                        _ => {
                             streams.remove(id);
                             let _ = transport.send_frame(&frame_close(id)).await;
                             return;
@@ -283,7 +297,6 @@ pub async fn run_host_tunnel(transport: TunnelTransport, target: SocketAddr) -> 
                             match reader.read(&mut buf).await {
                                 Ok(0) | Err(_) => {
                                     let _ = read_transport.send_frame(&frame_close(id)).await;
-                                    read_streams.remove(id);
                                     break;
                                 }
                                 Ok(n) => {
@@ -300,13 +313,21 @@ pub async fn run_host_tunnel(transport: TunnelTransport, target: SocketAddr) -> 
                         }
                     });
 
+                    let mut write_failed = false;
                     while let Some(data) = rx.recv().await {
                         if writer.write_all(&data).await.is_err() {
+                            write_failed = true;
                             break;
                         }
                     }
-                    let _ = writer.shutdown().await;
-                    read_task.abort();
+                    if write_failed {
+                        read_task.abort();
+                        let _ = transport.send_frame(&frame_close(id)).await;
+                        let _ = writer.shutdown().await;
+                    } else {
+                        let _ = writer.shutdown().await;
+                        let _ = read_task.await;
+                    }
                     streams.remove(id);
                 });
             }

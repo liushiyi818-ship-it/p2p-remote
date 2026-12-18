@@ -134,6 +134,145 @@ async fn relay_fallback_roundtrip_when_udp_punch_disabled() {
     server_task.abort();
 }
 
+struct TunnelFixture {
+    local_addr: std::net::SocketAddr,
+    tasks: Vec<JoinHandle<()>>,
+}
+
+impl TunnelFixture {
+    fn shutdown(self) {
+        for task in self.tasks {
+            task.abort();
+        }
+    }
+}
+
+async fn spawn_tunnel_fixture(room: &'static str, force_relay: bool) -> TunnelFixture {
+    let server_timeout = if force_relay {
+        Duration::from_millis(300)
+    } else {
+        Duration::from_millis(500)
+    };
+    let punch_window = if force_relay {
+        Duration::from_millis(60)
+    } else {
+        Duration::from_millis(400)
+    };
+    let expected_path = if force_relay {
+        TunnelPath::Relay
+    } else {
+        TunnelPath::Direct
+    };
+    let (server_addr, server_task) = spawn_server(server_timeout).await;
+    let (echo_addr, echo_task) = spawn_echo_server().await;
+
+    let mut host_cfg = HostConfig::new(server_addr, room, "s3cret", echo_addr);
+    host_cfg.punch_window = punch_window;
+    host_cfg.force_relay = force_relay;
+    let host_task = tokio::spawn(async move {
+        let est = connect_host(&host_cfg).await.expect("host connect");
+        assert_eq!(est.path, expected_path);
+        let _ = run_host_tunnel(est.transport, host_cfg.target).await;
+    });
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    let mut guest_cfg = GuestConfig::new(server_addr, room, "s3cret");
+    guest_cfg.punch_window = punch_window;
+    guest_cfg.force_relay = force_relay;
+    let guest = tokio::time::timeout(Duration::from_secs(5), connect_guest(&guest_cfg))
+        .await
+        .expect("guest connect timeout")
+        .expect("guest connect");
+    assert_eq!(guest.path, expected_path);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let local_addr = listener.local_addr().unwrap();
+    let guest_task = tokio::spawn(async move {
+        let _ = run_guest_tunnel(guest.transport, listener).await;
+    });
+
+    TunnelFixture {
+        local_addr,
+        tasks: vec![server_task, echo_task, host_task, guest_task],
+    }
+}
+
+async fn echo_payload(addr: std::net::SocketAddr, size: usize, seed: u8) {
+    let payload: Vec<u8> = (0..size)
+        .map(|i| {
+            ((i as u32)
+                .wrapping_mul(31)
+                .wrapping_add(u32::from(seed) * 17)
+                & 0xff) as u8
+        })
+        .collect();
+    let stream = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(addr))
+        .await
+        .expect("connect local tunnel timeout")
+        .expect("connect local tunnel");
+    stream.set_nodelay(true).unwrap();
+    let (mut reader, mut writer) = stream.into_split();
+    let expected = payload.clone();
+    let write_task = tokio::spawn(async move {
+        writer.write_all(&expected).await.unwrap();
+        let _ = writer.shutdown().await;
+    });
+    let mut received = vec![0u8; size];
+    tokio::time::timeout(Duration::from_secs(20), reader.read_exact(&mut received))
+        .await
+        .expect("echo read timeout")
+        .expect("echo read");
+    tokio::time::timeout(Duration::from_secs(5), write_task)
+        .await
+        .expect("echo write timeout")
+        .expect("echo write task");
+    assert_eq!(received, payload, "payload mismatch for seed {seed}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn direct_tunnel_multiplexes_concurrent_streams_with_half_close() {
+    let fixture = spawn_tunnel_fixture("room-stress-direct", false).await;
+    let mut tasks = Vec::new();
+    for seed in 0..4u8 {
+        let addr = fixture.local_addr;
+        tasks.push(tokio::spawn(async move {
+            echo_payload(addr, 32 * 1024, seed).await;
+        }));
+    }
+    for task in tasks {
+        tokio::time::timeout(Duration::from_secs(30), task)
+            .await
+            .expect("concurrent direct stream timed out")
+            .expect("concurrent direct stream failed");
+    }
+    for seed in 0..6u8 {
+        echo_payload(fixture.local_addr, 300, 100 + seed).await;
+    }
+    fixture.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn relay_tunnel_multiplexes_concurrent_streams_with_half_close() {
+    let fixture = spawn_tunnel_fixture("room-stress-relay", true).await;
+    let mut tasks = Vec::new();
+    for seed in 0..4u8 {
+        let addr = fixture.local_addr;
+        tasks.push(tokio::spawn(async move {
+            echo_payload(addr, 16 * 1024, 50 + seed).await;
+        }));
+    }
+    for task in tasks {
+        tokio::time::timeout(Duration::from_secs(30), task)
+            .await
+            .expect("concurrent relay stream timed out")
+            .expect("concurrent relay stream failed");
+    }
+    for seed in 0..4u8 {
+        echo_payload(fixture.local_addr, 512, 200 + seed).await;
+    }
+    fixture.shutdown();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn wrong_token_is_rejected_by_host() {
     let (server_addr, server_task) = spawn_server(Duration::from_millis(300)).await;

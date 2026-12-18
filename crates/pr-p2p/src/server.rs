@@ -21,6 +21,7 @@ use crate::udp::{decode_hello, UdpHello};
 pub const DEFAULT_P2P_PORT: u16 = 7000;
 pub const DEFAULT_PUNCH_TIMEOUT: Duration = Duration::from_millis(2500);
 const RELAY_PAIR_TIMEOUT: Duration = Duration::from_secs(30);
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone)]
 pub struct P2pServerConfig {
@@ -226,12 +227,31 @@ impl ServerCore {
         }
     }
 
+    fn conn_bound_to_room(&self, conn_id: u64) -> bool {
+        self.rooms.values().any(|room| {
+            room.host.conn_id == conn_id
+                || room
+                    .guest
+                    .as_ref()
+                    .is_some_and(|guest| guest.conn_id == conn_id)
+        })
+    }
+
     fn on_host_register(&mut self, conn_id: u64, room: String, nonce: String) {
         if let Err(err) = validate_room(&room) {
             self.reply(
                 conn_id,
                 ServerMsg::Error {
                     message: err.to_string(),
+                },
+            );
+            return;
+        }
+        if self.conn_bound_to_room(conn_id) {
+            self.reply(
+                conn_id,
+                ServerMsg::Error {
+                    message: "this connection is already bound to a room".into(),
                 },
             );
             return;
@@ -277,6 +297,15 @@ impl ServerCore {
                 conn_id,
                 ServerMsg::Rejected {
                     reason: "invalid room id".into(),
+                },
+            );
+            return;
+        }
+        if self.conn_bound_to_room(conn_id) {
+            self.reply(
+                conn_id,
+                ServerMsg::Rejected {
+                    reason: "this connection is already bound to a room".into(),
                 },
             );
             return;
@@ -594,20 +623,13 @@ impl ServerCore {
 
     fn on_closed(&mut self, conn_id: u64) {
         self.conns.remove(&conn_id);
-        let Some(room_id) = self.rooms.iter().find_map(|(id, room)| {
-            let matched = room.host.conn_id == conn_id
-                || room
-                    .guest
-                    .as_ref()
-                    .is_some_and(|guest| guest.conn_id == conn_id);
-            matched.then(|| id.clone())
-        }) else {
-            return;
-        };
-        let Some(room) = self.rooms.get(&room_id) else {
-            return;
-        };
-        if room.host.conn_id == conn_id {
+        let hosted: Vec<String> = self
+            .rooms
+            .iter()
+            .filter(|(_, room)| room.host.conn_id == conn_id)
+            .map(|(room_id, _)| room_id.clone())
+            .collect();
+        for room_id in hosted {
             if let Some(room) = self.rooms.remove(&room_id) {
                 if let Some(guest) = room.guest {
                     let _ = guest.tx.send(ServerMsg::Error {
@@ -615,15 +637,20 @@ impl ServerCore {
                     });
                 }
             }
-            return;
         }
-        let guest_matches = room
-            .guest
-            .as_ref()
-            .is_some_and(|guest| guest.conn_id == conn_id);
-        if guest_matches {
+        let guest_rooms: Vec<String> = self
+            .rooms
+            .iter()
+            .filter(|(_, room)| {
+                room.guest
+                    .as_ref()
+                    .is_some_and(|guest| guest.conn_id == conn_id)
+            })
+            .map(|(room_id, _)| room_id.clone())
+            .collect();
+        for room_id in guest_rooms {
             let Some(room) = self.rooms.get_mut(&room_id) else {
-                return;
+                continue;
             };
             room.guest = None;
             room.guest_decision = None;
@@ -641,7 +668,9 @@ impl ServerCore {
 
 async fn handle_connection(mut stream: TcpStream, conn_id: u64, event_tx: UnboundedSender<Event>) {
     let _ = stream.set_nodelay(true);
-    let Ok(first_line) = read_json_line(&mut stream).await else {
+    let Ok(Ok(first_line)) =
+        tokio::time::timeout(HANDSHAKE_TIMEOUT, read_json_line(&mut stream)).await
+    else {
         return;
     };
     let Ok(first_msg) = serde_json::from_str::<ClientMsg>(&first_line) else {

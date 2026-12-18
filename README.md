@@ -25,7 +25,7 @@ p2p-remote/
 │  ├─ pr-ssh/         # russh 0.66（ring 后端）：配置、PTY、隧道管理、RFC 4253 banner 读取
 │  ├─ pr-decode/      # 解码 trait、统一编码回退协商（H.264 4:2:0 / payload 123）、Windows/Android 骨架
 │  ├─ pr-net/         # 网络抽象：直连 TCP（含超时）/ UDP 保活；M4 接 tsnet
-│  ├─ pr-p2p/         # 自建 P2P：TCP/UDP 单端口信令、UDP 打洞直连、TCP 中继回退与多流隧道
+│  ├─ pr-p2p/         # 自建 P2P：TCP/UDP 单端口信令、UDP 打洞直连（保活/对端超时检测）、TCP 中继回退与多流隧道
 │  ├─ pr-discovery/   # mDNS/Bonjour（mdns-sd 0.23：_rfb._tcp、_rdp._tcp）
 │  └─ pr-ffi/         # FFI 出口（flutter_rust_bridge 配置就绪，含局域网发现/会话/TOFU/输入分发 DTO）
 ├─ apps/
@@ -41,7 +41,7 @@ p2p-remote/
 ## 快速验证与局域网探测
 
 ```bash
-# 静态检查与全量测试（当前 158 / 158 通过，另有 2 个需真实服务端的 #[ignore] 联调测试）
+# 静态检查与全量测试（当前 162 / 162 通过，另有 2 个需真实服务端的 #[ignore] 联调测试）
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace

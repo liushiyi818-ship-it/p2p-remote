@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -22,6 +22,8 @@ pub const KIND_PUNCH_ACK: u8 = 3;
 const KIND_DATA: u8 = 4;
 const KIND_ACK: u8 = 5;
 const KIND_KEEPALIVE: u8 = 6;
+const KIND_KEEPALIVE_ACK: u8 = 7;
+const KIND_CLOSE: u8 = 8;
 
 const MAGIC_LEN: usize = UDP_MAGIC.len();
 const KIND_OFFSET: usize = MAGIC_LEN;
@@ -174,6 +176,9 @@ pub struct ReliableConfig {
     pub window: usize,
     pub max_retries: u32,
     pub queue_capacity: usize,
+    pub keepalive_interval: Duration,
+    /// 超过该时长未收到对端任何有效报文即认为连接已断开（零值表示不检测）。
+    pub peer_timeout: Duration,
 }
 
 impl Default for ReliableConfig {
@@ -184,6 +189,8 @@ impl Default for ReliableConfig {
             window: 32,
             max_retries: 12,
             queue_capacity: 256,
+            keepalive_interval: Duration::from_secs(4),
+            peer_timeout: Duration::from_secs(20),
         }
     }
 }
@@ -223,6 +230,8 @@ impl ReliableUdpChannel {
         let closed = Arc::new(AtomicBool::new(false));
         let close_notify = Arc::new(Notify::new());
         let ack_to_send = Arc::new(AtomicU32::new(1));
+        let epoch = Instant::now();
+        let last_peer_ms = Arc::new(AtomicU64::new(0));
 
         tokio::spawn(recv_loop(
             socket.clone(),
@@ -233,6 +242,8 @@ impl ReliableUdpChannel {
             recv_tx,
             ack_tx,
             ack_to_send.clone(),
+            epoch,
+            last_peer_ms.clone(),
         ));
         tokio::spawn(send_loop(
             socket,
@@ -243,6 +254,8 @@ impl ReliableUdpChannel {
             closed.clone(),
             close_notify.clone(),
             ack_to_send,
+            epoch,
+            last_peer_ms,
             config,
         ));
 
@@ -255,6 +268,9 @@ impl ReliableUdpChannel {
     }
 
     pub async fn send_msg(&self, msg: Vec<u8>) -> Result<()> {
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(CoreError::Protocol("P2P UDP channel is closed".into()));
+        }
         if msg.len() > MAX_UDP_MESSAGE {
             return Err(CoreError::Protocol(format!(
                 "P2P UDP message too large: {} bytes (max {MAX_UDP_MESSAGE})",
@@ -291,6 +307,11 @@ fn rto_for(retries: u32, config: &ReliableConfig) -> Duration {
         .min(config.max_rto)
 }
 
+fn mark_peer_alive(epoch: Instant, last_peer_ms: &AtomicU64) {
+    let elapsed = epoch.elapsed().as_millis() as u64;
+    last_peer_ms.store(elapsed, Ordering::Relaxed);
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn recv_loop(
     socket: Arc<UdpSocket>,
@@ -301,6 +322,8 @@ async fn recv_loop(
     recv_tx: mpsc::Sender<Vec<u8>>,
     ack_tx: mpsc::UnboundedSender<u32>,
     ack_to_send: Arc<AtomicU32>,
+    epoch: Instant,
+    last_peer_ms: Arc<AtomicU64>,
 ) {
     let mut buf = vec![0u8; 2048];
     let mut next_expected: u32 = 1;
@@ -313,8 +336,17 @@ async fn recv_loop(
             _ = close_notify.notified() => break,
             res = socket.recv_from(&mut buf) => res,
         };
-        let Ok((n, src)) = received else {
-            break;
+        let (n, src) = match received {
+            Ok(value) => value,
+            Err(_) => {
+                if closed.load(Ordering::SeqCst) {
+                    break;
+                }
+                // Windows 在对端端口暂不可达时会返回 WSAECONNRESET 等瞬态错误，
+                // 直接退出会把仍可恢复的直连通道误判为断开。
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                continue;
+            }
         };
         if src != peer {
             continue;
@@ -331,6 +363,7 @@ async fn recv_loop(
                 if sid != session_id {
                     continue;
                 }
+                mark_peer_alive(epoch, &last_peer_ms);
                 let _ = ack_tx.send(ack);
                 if seq == next_expected {
                     next_expected = next_expected.wrapping_add(1);
@@ -350,8 +383,33 @@ async fn recv_loop(
             KIND_ACK => {
                 if let Some((sid, ack)) = parse_ack(packet) {
                     if sid == session_id {
+                        mark_peer_alive(epoch, &last_peer_ms);
                         let _ = ack_tx.send(ack);
                     }
+                }
+            }
+            KIND_KEEPALIVE | KIND_KEEPALIVE_ACK | KIND_CLOSE => {
+                let Some((kind, sid)) = parse_punch(packet) else {
+                    continue;
+                };
+                if sid != session_id {
+                    continue;
+                }
+                match kind {
+                    KIND_KEEPALIVE => {
+                        mark_peer_alive(epoch, &last_peer_ms);
+                        let _ = socket
+                            .send_to(&encode_punch(KIND_KEEPALIVE_ACK, session_id), peer)
+                            .await;
+                    }
+                    KIND_KEEPALIVE_ACK => {
+                        mark_peer_alive(epoch, &last_peer_ms);
+                    }
+                    KIND_CLOSE => {
+                        mark_closed(&closed, &close_notify);
+                        break;
+                    }
+                    _ => {}
                 }
             }
             _ => {}
@@ -377,6 +435,8 @@ async fn send_loop(
     closed: Arc<AtomicBool>,
     close_notify: Arc<Notify>,
     ack_to_send: Arc<AtomicU32>,
+    epoch: Instant,
+    last_peer_ms: Arc<AtomicU64>,
     config: ReliableConfig,
 ) {
     let mut pending: VecDeque<Vec<u8>> = VecDeque::new();
@@ -389,6 +449,14 @@ async fn send_loop(
     loop {
         if closed.load(Ordering::SeqCst) {
             break;
+        }
+        if !config.peer_timeout.is_zero() {
+            let elapsed_ms = epoch.elapsed().as_millis() as u64;
+            let timeout_ms = config.peer_timeout.as_millis() as u64;
+            if elapsed_ms.saturating_sub(last_peer_ms.load(Ordering::Relaxed)) >= timeout_ms {
+                mark_closed(&closed, &close_notify);
+                break;
+            }
         }
 
         let mut disconnected = false;
@@ -453,7 +521,9 @@ async fn send_loop(
             last_send = Instant::now();
         }
 
-        if now.saturating_duration_since(last_send) >= Duration::from_secs(4) {
+        if !config.keepalive_interval.is_zero()
+            && now.saturating_duration_since(last_send) >= config.keepalive_interval
+        {
             let _ = socket
                 .send_to(&encode_punch(KIND_KEEPALIVE, session_id), peer)
                 .await;
@@ -476,6 +546,10 @@ async fn send_loop(
             },
         }
     }
+
+    let _ = socket
+        .send_to(&encode_punch(KIND_CLOSE, session_id), peer)
+        .await;
 }
 
 #[cfg(test)]
@@ -522,6 +596,8 @@ mod tests {
             window: 8,
             max_retries: 12,
             queue_capacity: 64,
+            keepalive_interval: Duration::from_millis(50),
+            peer_timeout: Duration::from_secs(5),
         }
     }
 
@@ -635,6 +711,55 @@ mod tests {
             send_a.await.unwrap();
             send_b.await.unwrap();
             proxy.abort();
+        });
+    }
+
+    #[test]
+    fn reliable_channel_close_notifies_peer_and_rejects_sends() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let sock_a = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+            let sock_b = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+            let addr_a = sock_a.local_addr().unwrap();
+            let addr_b = sock_b.local_addr().unwrap();
+            let ch_a = ReliableUdpChannel::start_with_config(sock_a, addr_b, 21, test_config())
+                .await
+                .unwrap();
+            let ch_b = ReliableUdpChannel::start_with_config(sock_b, addr_a, 21, test_config())
+                .await
+                .unwrap();
+
+            ch_a.close();
+            assert!(ch_a.send_msg(vec![1, 2, 3]).await.is_err());
+            let received = tokio::time::timeout(Duration::from_secs(2), ch_b.recv_msg())
+                .await
+                .expect("peer close notification timed out");
+            assert!(received.is_none());
+            assert!(ch_a.recv_msg().await.is_none());
+        });
+    }
+
+    #[test]
+    fn reliable_channel_detects_silent_peer_timeout() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let sock_a = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+            let blackhole = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let blackhole_addr = blackhole.local_addr().unwrap();
+            let addr_a = sock_a.local_addr().unwrap();
+            let mut config = test_config();
+            config.keepalive_interval = Duration::from_millis(30);
+            config.peer_timeout = Duration::from_millis(200);
+            let ch = ReliableUdpChannel::start_with_config(sock_a, blackhole_addr, 22, config)
+                .await
+                .unwrap();
+
+            let received = tokio::time::timeout(Duration::from_secs(2), ch.recv_msg())
+                .await
+                .expect("peer timeout did not close channel");
+            assert!(received.is_none());
+            drop(blackhole);
+            let _ = addr_a;
         });
     }
 }
