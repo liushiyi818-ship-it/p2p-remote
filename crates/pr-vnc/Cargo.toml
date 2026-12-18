@@ -10,3 +10,4 @@ pr-core.workspace = true
 tokio.workspace = true
 serde.workspace = true
 flate2 = "1"
+jpeg-decoder = { version = "0.3", default-features = false }

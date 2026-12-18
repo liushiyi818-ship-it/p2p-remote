@@ -48,6 +48,8 @@ pub enum VncEncoding {
     CopyRect = 1,
     Tight = 7,
     Zrle = 16,
+    /// Tight JPEG 质量等级伪编码（-23 最高，-32 最低）；客户端声明后服务端才会发送 Tight JPEG。
+    JpegQualityHigh = -23,
     DesktopSize = -223,
 }
 
@@ -147,6 +149,7 @@ impl VncConfig {
             ],
             preferred_encodings: vec![
                 VncEncoding::Tight,
+                VncEncoding::JpegQualityHigh,
                 VncEncoding::Zrle,
                 VncEncoding::CopyRect,
                 VncEncoding::Raw,
@@ -432,9 +435,11 @@ async fn apply_next_rectangle_inner<R: AsyncRead + Unpin>(
                 fb.apply_raw_rect(rect, &rgba)?;
             }
             tight::TightSubEncoding::Jpeg => {
-                return Err(CoreError::Unimplemented(
-                    "Tight JPEG stream decoding pending jpeg decoder wiring",
-                ));
+                let comp_len = tight::read_compact_length(reader).await?;
+                let mut jpeg = vec![0u8; comp_len];
+                reader.read_exact(&mut jpeg).await?;
+                let rgba = tight::decode_tight_jpeg(&jpeg, rect.width, rect.height)?;
+                fb.apply_raw_rect(rect, &rgba)?;
             }
         }
     } else if rect.encoding == VncEncoding::Zrle as i32 {
@@ -617,6 +622,15 @@ mod tests {
         assert_eq!(enc[0], MSG_SET_ENCODINGS);
         assert_eq!(u16::from_be_bytes([enc[2], enc[3]]), 2);
         assert_eq!(i32::from_be_bytes([enc[4], enc[5], enc[6], enc[7]]), 7);
+
+        let jpeg_q = encode_set_encodings(&[VncEncoding::JpegQualityHigh]);
+        assert_eq!(
+            i32::from_be_bytes([jpeg_q[4], jpeg_q[5], jpeg_q[6], jpeg_q[7]]),
+            -23
+        );
+        assert!(VncConfig::lan_default("vnc.local")
+            .preferred_encodings
+            .contains(&VncEncoding::JpegQualityHigh));
 
         let key = encode_key_event(0x0041, true);
         assert_eq!(key[0], MSG_KEY_EVENT);
@@ -956,6 +970,69 @@ mod tests {
             assert_eq!(fb.pixel_at(1, 3), Some([0, 0, 0, 255]));
             assert_eq!(fb.pixel_at(2, 3), Some([0, 0, 0, 255]));
             assert_eq!(fb.pixel_at(3, 3), Some([255, 255, 255, 255]));
+
+            srv.await.unwrap();
+        });
+    }
+
+    #[test]
+    fn apply_next_rectangle_handles_tight_jpeg_over_duplex() {
+        use flate2::{Compress, Compression, FlushCompress, Status};
+
+        const JPEG_SOLID: &[u8] = include_bytes!("../tests/fixtures/tight_jpeg_solid.jpg");
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let (mut client, mut server) = duplex(4096);
+            let srv = tokio::spawn(async move {
+                // 1) 16x16 Tight JPEG，control = 0x91（JPEG + 重置 zlib 流 0）
+                let len_bytes = tight::encode_compact_length(JPEG_SOLID.len()).unwrap();
+                server.write_u16(0).await.unwrap();
+                server.write_u16(0).await.unwrap();
+                server.write_u16(16).await.unwrap();
+                server.write_u16(16).await.unwrap();
+                server.write_i32(VncEncoding::Tight as i32).await.unwrap();
+                server.write_u8(0x91).await.unwrap();
+                server.write_all(&len_bytes).await.unwrap();
+                server.write_all(JPEG_SOLID).await.unwrap();
+
+                // 2) 紧随其后的 Basic 压缩矩形（4x1 紧凑 RGB = 12 字节 >= 12）
+                //    使用全新压缩器且 control = 0x00，验证 JPEG 控制字节的 reset_mask 已生效
+                let raw: Vec<u8> = [7u8, 8, 9].repeat(4);
+                let mut comp = Compress::new(Compression::default(), true);
+                let mut zbuf = vec![0u8; 128];
+                let status = comp.compress(&raw, &mut zbuf, FlushCompress::Sync).unwrap();
+                assert_eq!(status, Status::Ok);
+                zbuf.truncate(comp.total_out() as usize);
+                let len2 = tight::encode_compact_length(zbuf.len()).unwrap();
+
+                server.write_u16(0).await.unwrap();
+                server.write_u16(17).await.unwrap();
+                server.write_u16(4).await.unwrap();
+                server.write_u16(1).await.unwrap();
+                server.write_i32(VncEncoding::Tight as i32).await.unwrap();
+                server.write_u8(0x00).await.unwrap();
+                server.write_all(&len2).await.unwrap();
+                server.write_all(&zbuf).await.unwrap();
+            });
+
+            let mut fb = Framebuffer::new(16, 18);
+            let mut state = VncDecoderState::default();
+
+            apply_next_rectangle_with_state(&mut client, &mut fb, &mut state)
+                .await
+                .unwrap();
+            let px = fb.pixel_at(8, 8).unwrap();
+            assert_eq!(px[3], 255);
+            for (actual, expected) in px[..3].iter().zip([200u8, 50, 100]) {
+                assert!((*actual as i32 - expected as i32).abs() <= 12);
+            }
+
+            apply_next_rectangle_with_state(&mut client, &mut fb, &mut state)
+                .await
+                .unwrap();
+            assert_eq!(fb.pixel_at(0, 17), Some([7, 8, 9, 255]));
+            assert_eq!(fb.pixel_at(3, 17), Some([7, 8, 9, 255]));
 
             srv.await.unwrap();
         });

@@ -406,6 +406,66 @@ pub fn decode_tight_basic_to_rgba(
     Ok(rgba)
 }
 
+/// 将 Tight JPEG 子编码的 JFIF 数据解码为 RGBA32，要求 JPEG 尺寸与矩形一致。
+pub fn decode_tight_jpeg(jpeg: &[u8], width: u16, height: u16) -> Result<Vec<u8>> {
+    use jpeg_decoder::{Decoder, PixelFormat as JpegPixelFormat};
+
+    let w = width as usize;
+    let h = height as usize;
+    let pixels = w.checked_mul(h).filter(|&n| n > 0).ok_or_else(|| {
+        CoreError::Protocol(format!("invalid Tight JPEG rect size: {width}x{height}"))
+    })?;
+    let map_err =
+        |e: jpeg_decoder::Error| CoreError::Protocol(format!("Tight JPEG decode failed: {e}"));
+
+    let mut decoder = Decoder::new(jpeg);
+    decoder.set_max_decoding_buffer_size(pixels.saturating_mul(4));
+    decoder.read_info().map_err(map_err)?;
+    let info = decoder
+        .info()
+        .ok_or_else(|| CoreError::Protocol("Tight JPEG missing header".into()))?;
+    if info.width != width || info.height != height {
+        return Err(CoreError::Protocol(format!(
+            "Tight JPEG size mismatch: expected {width}x{height}, got {}x{}",
+            info.width, info.height
+        )));
+    }
+
+    let data = decoder.decode().map_err(map_err)?;
+    let mut rgba = Vec::with_capacity(pixels * 4);
+    match info.pixel_format {
+        JpegPixelFormat::RGB24 => {
+            if data.len() != pixels * 3 {
+                return Err(CoreError::Protocol(format!(
+                    "Tight JPEG RGB payload size mismatch: expected {}, got {}",
+                    pixels * 3,
+                    data.len()
+                )));
+            }
+            for px in data.chunks_exact(3) {
+                rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
+            }
+        }
+        JpegPixelFormat::L8 => {
+            if data.len() != pixels {
+                return Err(CoreError::Protocol(format!(
+                    "Tight JPEG grayscale payload size mismatch: expected {pixels}, got {}",
+                    data.len()
+                )));
+            }
+            for &v in &data {
+                rgba.extend_from_slice(&[v, v, v, 255]);
+            }
+        }
+        JpegPixelFormat::L16 | JpegPixelFormat::CMYK32 => {
+            return Err(CoreError::Unimplemented(
+                "unsupported Tight JPEG pixel format",
+            ));
+        }
+    }
+    Ok(rgba)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -618,5 +678,70 @@ mod tests {
         let err = decode_tight_basic_to_rgba(&TightFilter::Gradient, &codec, 1, 1, &[0x00, 0xF8])
             .unwrap_err();
         assert!(matches!(err, CoreError::Unimplemented(_)));
+    }
+
+    const JPEG_SOLID: &[u8] = include_bytes!("../tests/fixtures/tight_jpeg_solid.jpg");
+    const JPEG_SPLIT: &[u8] = include_bytes!("../tests/fixtures/tight_jpeg_split.jpg");
+    const JPEG_GRAY: &[u8] = include_bytes!("../tests/fixtures/tight_jpeg_gray.jpg");
+
+    fn assert_pixel_near(actual: [u8; 4], expected: [u8; 3], tolerance: i32) {
+        assert_eq!(actual[3], 255);
+        for ch in 0..3 {
+            let diff = (actual[ch] as i32 - expected[ch] as i32).abs();
+            assert!(
+                diff <= tolerance,
+                "channel {ch}: actual {} vs expected {} (tolerance {tolerance})",
+                actual[ch],
+                expected[ch]
+            );
+        }
+    }
+
+    #[test]
+    fn tight_jpeg_decodes_rgb_and_grayscale_to_rgba() {
+        // 16x16 纯色 (200, 50, 100)
+        let solid = decode_tight_jpeg(JPEG_SOLID, 16, 16).unwrap();
+        assert_eq!(solid.len(), 16 * 16 * 4);
+        for y in 0..16usize {
+            for x in 0..16usize {
+                let idx = (y * 16 + x) * 4;
+                assert_pixel_near(
+                    [solid[idx], solid[idx + 1], solid[idx + 2], solid[idx + 3]],
+                    [200, 50, 100],
+                    12,
+                );
+            }
+        }
+
+        // 16x16 左黑右蓝
+        let split = decode_tight_jpeg(JPEG_SPLIT, 16, 16).unwrap();
+        assert_eq!(split.len(), 16 * 16 * 4);
+        let px = |x: usize, y: usize| {
+            let idx = (y * 16 + x) * 4;
+            [split[idx], split[idx + 1], split[idx + 2], split[idx + 3]]
+        };
+        assert_pixel_near(px(1, 8), [0, 0, 0], 16);
+        assert_pixel_near(px(14, 8), [0, 0, 255], 20);
+
+        // 8x8 灰度
+        let gray = decode_tight_jpeg(JPEG_GRAY, 8, 8).unwrap();
+        assert_eq!(gray.len(), 8 * 8 * 4);
+        for px in gray.chunks_exact(4) {
+            assert_pixel_near([px[0], px[1], px[2], px[3]], [128, 128, 128], 4);
+        }
+    }
+
+    #[test]
+    fn tight_jpeg_rejects_bad_size_and_malformed_data() {
+        // 尺寸与矩形不一致
+        let err = decode_tight_jpeg(JPEG_SOLID, 8, 8).unwrap_err();
+        assert!(matches!(err, CoreError::Protocol(_)));
+
+        // 零尺寸矩形
+        assert!(decode_tight_jpeg(JPEG_SOLID, 0, 16).is_err());
+
+        // 截断/非 JPEG 数据
+        assert!(decode_tight_jpeg(&[0xFF, 0xD8, 0xFF, 0xD9], 1, 1).is_err());
+        assert!(decode_tight_jpeg(b"not a jpeg", 16, 16).is_err());
     }
 }
