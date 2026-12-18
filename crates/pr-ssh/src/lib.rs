@@ -4,6 +4,7 @@ use pr_core::{CoreError, Result};
 pub use russh;
 use russh::client::Config as RusshClientConfig;
 use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 
 pub const DEFAULT_SSH_PORT: u16 = 22;
 
@@ -91,6 +92,30 @@ pub struct SftpEntry {
     pub name: String,
     pub is_dir: bool,
     pub size_bytes: u64,
+}
+
+/// 读取并校验远端 SSH 服务端版本标识（RFC 4253 §4.2，允许前置提示行）。
+pub async fn read_ssh_banner<R: AsyncRead + Unpin>(reader: &mut R) -> Result<String> {
+    let mut buf_reader = BufReader::new(reader);
+    for _ in 0..16 {
+        let mut line = String::new();
+        let n = buf_reader.read_line(&mut line).await?;
+        if n == 0 {
+            return Err(CoreError::Protocol(
+                "SSH server closed before banner".into(),
+            ));
+        }
+        let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+        if trimmed.len() > 255 {
+            return Err(CoreError::Protocol("SSH banner exceeds 255 bytes".into()));
+        }
+        if trimmed.starts_with("SSH-") {
+            return Ok(trimmed.to_string());
+        }
+    }
+    Err(CoreError::Protocol(
+        "too many pre-banner lines from SSH server".into(),
+    ))
 }
 
 /// SSH 会话封装。
@@ -188,5 +213,23 @@ mod tests {
         assert!(!s.remove_tunnel("127.0.0.1:15900"));
         assert_eq!(s.tunnels().len(), 1);
         assert!(s.resize_pty(0, 30).is_err());
+    }
+
+    #[test]
+    fn reads_ssh_banner_skipping_preamble() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            use tokio::io::{duplex, AsyncWriteExt};
+            let (mut client, mut server) = duplex(256);
+            let srv = tokio::spawn(async move {
+                server
+                    .write_all(b"Notice: authorized only\r\nSSH-2.0-OpenSSH_9.6p1\r\n")
+                    .await
+                    .unwrap();
+            });
+            let banner = read_ssh_banner(&mut client).await.unwrap();
+            assert_eq!(banner, "SSH-2.0-OpenSSH_9.6p1");
+            srv.await.unwrap();
+        });
     }
 }

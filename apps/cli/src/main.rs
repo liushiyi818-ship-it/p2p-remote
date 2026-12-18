@@ -8,6 +8,7 @@ use pr_apple::perform_handshake;
 use pr_discovery::discover_lan;
 use pr_net::connect_tcp;
 use pr_rdp::{RdpConfig, RdpSession, DEFAULT_RDP_PORT};
+use pr_ssh::{read_ssh_banner, DEFAULT_SSH_PORT};
 use pr_vnc::{negotiate_rfb_3_8, VncConfig, DEFAULT_VNC_PORT};
 use tracing::info;
 
@@ -54,6 +55,14 @@ enum Commands {
         host: String,
         /// VNC 端口
         #[arg(short, long, default_value_t = DEFAULT_VNC_PORT)]
+        port: u16,
+    },
+    /// 探测局域网 SSH 服务端 banner（RFC 4253）
+    ProbeSsh {
+        /// 主机名或 IP
+        host: String,
+        /// SSH 端口
+        #[arg(short, long, default_value_t = DEFAULT_SSH_PORT)]
         port: u16,
     },
     /// 列出局域网发现的远程主机（mDNS: _rfb._tcp / _rdp._tcp）
@@ -119,6 +128,13 @@ async fn main() -> anyhow::Result<()> {
             let cfg = VncConfig::lan_default(&host);
             let sec = negotiate_rfb_3_8(&mut stream, &cfg.preferred_security).await?;
             println!("VNC Probe OK -> {host}:{port}, selected_security={sec:?}");
+        }
+        Commands::ProbeSsh { host, port } => {
+            let addr = resolve_addr(&host, port)?;
+            info!(%host, %addr, "probing SSH server banner");
+            let mut stream = connect_tcp(addr).await?;
+            let banner = read_ssh_banner(&mut stream).await?;
+            println!("SSH Probe OK -> {host}:{port}, banner={banner}");
         }
         Commands::List { timeout_secs } => {
             let hosts = discover_lan(Duration::from_secs(timeout_secs)).await?;

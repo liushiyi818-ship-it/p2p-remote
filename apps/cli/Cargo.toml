@@ -14,6 +14,7 @@ pr-decode.workspace = true
 pr-net.workspace = true
 pr-rdp.workspace = true
 pr-vnc.workspace = true
+pr-ssh.workspace = true
 tokio.workspace = true
 clap.workspace = true
 anyhow.workspace = true
