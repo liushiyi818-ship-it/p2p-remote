@@ -41,6 +41,9 @@ use ironrdp::pdu::rdp::capability_sets::{
 };
 use ironrdp::pdu::rdp::client_info::TimezoneInfo;
 use ironrdp::pdu::x224::X224;
+use ironrdp::rdpsnd::client::{Rdpsnd, RdpsndClientHandler, RdpsndDvcState};
+use ironrdp::rdpsnd::codec::AudioDecoder;
+use ironrdp::rdpsnd::pdu::{AudioFormat, AudioFormatFlags, PitchPdu, VolumePdu, WaveFormat};
 use ironrdp::session::image::DecodedImage;
 use ironrdp::session::{ActiveStage, ActiveStageBuilder, ActiveStageOutput};
 use ironrdp_egfx::client::{GraphicsPipelineClient, GraphicsPipelineHandler};
@@ -50,6 +53,7 @@ use ironrdp_tokio::{FramedWrite, TokioFramed};
 use pr_core::{CoreError, InputEvent, Result, VideoCodec};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -215,7 +219,163 @@ pub enum RdpSessionEvent {
     EgfxFrameComplete {
         frame_id: u32,
     },
+    /// 服务端音频输出（RDPSND / AUDIO_PLAYBACK_DVC）解码后的交织 i16 PCM。
+    AudioPcm {
+        sample_rate: u32,
+        channels: u16,
+        timestamp: u32,
+        pcm: Vec<i16>,
+    },
+    /// 服务端调整音频输出音量（0..=0xFFFF）。
+    AudioVolume {
+        left: u16,
+        right: u16,
+    },
+    /// 服务端调整音频输出音调（16.16 定点数，0x10000 为原始音调）。
+    AudioPitch {
+        pitch: u32,
+    },
+    /// 服务端关闭音频输出流。
+    AudioClose,
     Terminate(String),
+}
+
+/// 已解码 PCM 音频的格式信息。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RdpAudioFormat {
+    pub sample_rate: u32,
+    pub channels: u16,
+}
+
+#[derive(Debug)]
+enum AudioEvent {
+    Pcm {
+        sample_rate: u32,
+        channels: u16,
+        timestamp: u32,
+        pcm: Vec<i16>,
+    },
+    Volume {
+        left: u16,
+        right: u16,
+    },
+    Pitch {
+        pitch: u32,
+    },
+    Close,
+}
+
+#[derive(Debug, Default)]
+struct AudioShared {
+    format: Option<RdpAudioFormat>,
+    decoded_chunks: u64,
+    events: Vec<AudioEvent>,
+}
+
+fn pcm16_format(channels: u16, sample_rate: u32) -> AudioFormat {
+    AudioFormat {
+        format: WaveFormat::PCM,
+        n_channels: channels,
+        n_samples_per_sec: sample_rate,
+        n_avg_bytes_per_sec: sample_rate * u32::from(channels) * 2,
+        n_block_align: channels * 2,
+        bits_per_sample: 16,
+        data: None,
+    }
+}
+
+#[derive(Debug)]
+struct RdpAudioHandler {
+    shared: Arc<Mutex<AudioShared>>,
+    formats: Vec<AudioFormat>,
+    decoder: Option<(AudioFormat, AudioDecoder)>,
+    active: bool,
+}
+
+impl RdpAudioHandler {
+    fn new(shared: Arc<Mutex<AudioShared>>) -> Self {
+        Self {
+            shared,
+            formats: vec![
+                pcm16_format(2, 48_000),
+                pcm16_format(2, 44_100),
+                pcm16_format(1, 48_000),
+                pcm16_format(1, 44_100),
+            ],
+            decoder: None,
+            active: false,
+        }
+    }
+
+    fn push_event(&self, event: AudioEvent) {
+        self.shared
+            .lock()
+            .expect("audio state poisoned")
+            .events
+            .push(event);
+    }
+}
+
+impl RdpsndClientHandler for RdpAudioHandler {
+    fn get_flags(&self) -> AudioFormatFlags {
+        AudioFormatFlags::VOLUME | AudioFormatFlags::PITCH
+    }
+
+    fn get_formats(&self) -> &[AudioFormat] {
+        &self.formats
+    }
+
+    fn wave(&mut self, format: &AudioFormat, timestamp: u32, data: Cow<'_, [u8]>) {
+        let needs_new_decoder = match &self.decoder {
+            Some((current, _)) => current != format,
+            None => true,
+        };
+        if needs_new_decoder {
+            let Ok(decoder) = AudioDecoder::new(format) else {
+                return;
+            };
+            self.decoder = Some((format.clone(), decoder));
+        }
+        let Some((_, decoder)) = self.decoder.as_mut() else {
+            return;
+        };
+        let mut pcm = Vec::new();
+        if decoder.decode(&data, &mut pcm).is_err() || pcm.is_empty() {
+            return;
+        }
+        self.active = true;
+        let audio_format = RdpAudioFormat {
+            sample_rate: format.n_samples_per_sec,
+            channels: format.n_channels,
+        };
+        let mut shared = self.shared.lock().expect("audio state poisoned");
+        shared.format = Some(audio_format);
+        shared.decoded_chunks += 1;
+        shared.events.push(AudioEvent::Pcm {
+            sample_rate: audio_format.sample_rate,
+            channels: audio_format.channels,
+            timestamp,
+            pcm,
+        });
+    }
+
+    fn set_volume(&mut self, volume: VolumePdu) {
+        self.push_event(AudioEvent::Volume {
+            left: volume.volume_left,
+            right: volume.volume_right,
+        });
+    }
+
+    fn set_pitch(&mut self, pitch: PitchPdu) {
+        self.push_event(AudioEvent::Pitch { pitch: pitch.pitch });
+    }
+
+    fn close(&mut self) {
+        self.decoder = None;
+        if std::mem::replace(&mut self.active, false) {
+            self.push_event(AudioEvent::Close);
+        }
+    }
 }
 
 /// 为 EGFX H.264/AVC420/AVC444 图形管线创建解码器的工厂（每个表面一个解码器实例）。
@@ -397,6 +557,7 @@ pub struct RdpSession {
     image: Option<DecodedImage>,
     input: InputDatabase,
     clipboard: Option<Arc<Mutex<ClipboardShared>>>,
+    audio: Option<Arc<Mutex<AudioShared>>>,
     egfx: Option<Arc<Mutex<EgfxShared>>>,
     egfx_h264_decoder_factory: Option<EgfxH264DecoderFactory>,
     fastpath_input_supported: bool,
@@ -426,6 +587,7 @@ impl RdpSession {
             image: None,
             input: InputDatabase::new(),
             clipboard: None,
+            audio: None,
             egfx: None,
             egfx_h264_decoder_factory: None,
             fastpath_input_supported: false,
@@ -496,6 +658,20 @@ impl RdpSession {
             .map(|dvc| dvc.processor().total_frames_decoded())
     }
 
+    /// 最近解码的音频 PCM 格式（收到首个音频块后可用）。
+    pub fn audio_format(&self) -> Option<RdpAudioFormat> {
+        self.audio
+            .as_ref()
+            .and_then(|shared| shared.lock().expect("audio state poisoned").format)
+    }
+
+    /// 已解码的音频块累计数量。
+    pub fn audio_decoded_chunks(&self) -> u64 {
+        self.audio.as_ref().map_or(0, |shared| {
+            shared.lock().expect("audio state poisoned").decoded_chunks
+        })
+    }
+
     /// 读取并处理服务端下一条 PDU，返回图形/指针/会话事件。
     ///
     /// 服务端关闭连接或要求终止时返回 `Terminate` 并清理活跃状态。
@@ -542,6 +718,7 @@ impl RdpSession {
         let mut events = Vec::new();
         let terminated = self.handle_stage_outputs(outputs, &mut events).await?;
         self.collect_egfx_events(&mut events);
+        self.collect_audio_events(&mut events);
         if terminated {
             self.clear_active();
             return Ok(events);
@@ -664,6 +841,34 @@ impl RdpSession {
         };
         for frame_id in frames {
             events.push(RdpSessionEvent::EgfxFrameComplete { frame_id });
+        }
+    }
+
+    fn collect_audio_events(&self, events: &mut Vec<RdpSessionEvent>) {
+        let Some(shared) = &self.audio else {
+            return;
+        };
+        let queued: Vec<AudioEvent> = {
+            let mut state = shared.lock().expect("audio state poisoned");
+            std::mem::take(&mut state.events)
+        };
+        for event in queued {
+            events.push(match event {
+                AudioEvent::Pcm {
+                    sample_rate,
+                    channels,
+                    timestamp,
+                    pcm,
+                } => RdpSessionEvent::AudioPcm {
+                    sample_rate,
+                    channels,
+                    timestamp,
+                    pcm,
+                },
+                AudioEvent::Volume { left, right } => RdpSessionEvent::AudioVolume { left, right },
+                AudioEvent::Pitch { pitch } => RdpSessionEvent::AudioPitch { pitch },
+                AudioEvent::Close => RdpSessionEvent::AudioClose,
+            });
         }
     }
 
@@ -911,6 +1116,7 @@ impl RdpSession {
         self.active_stage = None;
         self.input = InputDatabase::new();
         self.clipboard = None;
+        self.audio = None;
         self.egfx = None;
         self.fastpath_input_supported = false;
         self.activation_factory = None;
@@ -1078,6 +1284,16 @@ impl RdpSession {
             ClientConnector::new(self.build_connector_config(password), client_addr);
         let mut drdynvc = DrdynvcClient::new()
             .with_dynamic_channel(DisplayControlClient::new(|_| Ok(Vec::new())));
+        let mut audio = None;
+        if self.config.enable_audio {
+            let shared = Arc::new(Mutex::new(AudioShared::default()));
+            let dvc_state =
+                RdpsndDvcState::new(Box::new(RdpAudioHandler::new(Arc::clone(&shared))));
+            drdynvc = drdynvc
+                .with_dynamic_channel(dvc_state.channel())
+                .with_dynamic_channel(dvc_state.lossy_channel());
+            audio = Some(shared);
+        }
         let mut egfx = None;
         if self.config.enable_egfx_h264 {
             let shared = Arc::new(Mutex::new(EgfxShared::default()));
@@ -1102,6 +1318,10 @@ impl RdpSession {
             let backend = RdpClipboardBackend::new(Arc::clone(&shared));
             connector = connector.with_static_channel(CliprdrClient::new(Box::new(backend)));
             clipboard = Some(shared);
+        }
+        if let Some(shared) = &audio {
+            let handler = RdpAudioHandler::new(Arc::clone(shared));
+            connector = connector.with_static_channel(Rdpsnd::new(Box::new(handler)));
         }
         let mut framed = TokioFramed::new(tcp);
         let should_upgrade = ironrdp_tokio::connect_begin(&mut framed, &mut connector)
@@ -1167,6 +1387,7 @@ impl RdpSession {
         self.image = Some(image);
         self.input = InputDatabase::new();
         self.clipboard = clipboard;
+        self.audio = audio;
         self.egfx = egfx;
         self.fastpath_input_supported = fastpath_input_supported;
         self.activation_factory = Some(result.activation_factory);

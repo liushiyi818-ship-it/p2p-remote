@@ -1555,6 +1555,7 @@ dependencies = [
  "ironrdp-graphics",
  "ironrdp-input",
  "ironrdp-pdu",
+ "ironrdp-rdpsnd",
  "ironrdp-session",
 ]
 
@@ -2763,6 +2764,7 @@ dependencies = [
  "pr-core",
  "pr-decode",
  "pr-discovery",
+ "pr-media",
  "pr-net",
  "pr-rdp",
  "pr-ssh",
@@ -2780,6 +2782,7 @@ dependencies = [
  "hmac 0.12.1",
  "pr-core",
  "sha1 0.10.7",
+ "windows",
 ]
 
 [[package]]
@@ -2862,6 +2865,7 @@ dependencies = [
  "pr-core",
  "pr-discovery",
  "pr-ffi",
+ "pr-media",
  "pr-net",
  "pr-rdp",
  "pr-ssh",
