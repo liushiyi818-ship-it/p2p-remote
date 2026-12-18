@@ -5,10 +5,15 @@
 
 pub mod framebuffer;
 pub mod tight;
+pub mod vencrypt;
 pub mod zrle;
 
 pub use framebuffer::Framebuffer;
 pub use tight::TightDecoderState;
+pub use vencrypt::{
+    authenticate_vencrypt, certificate_sha256, negotiate_vencrypt, upgrade_vencrypt_tls,
+    VncCredentials, VncTlsConfig, VncTlsStream, VncTlsTrust, VncTransport, VncVeNCryptSubtype,
+};
 pub use zrle::{CpixelCodec, ZrleDecoderState};
 
 use pr_core::{CoreError, InputEvent, Result};
@@ -132,8 +137,18 @@ pub struct VncConfig {
     pub host: String,
     pub port: u16,
     pub preferred_security: Vec<VncSecurityType>,
+    #[serde(default = "default_vencrypt_subtypes")]
+    pub preferred_vencrypt_subtypes: Vec<VncVeNCryptSubtype>,
     pub preferred_encodings: Vec<VncEncoding>,
     pub shared_session: bool,
+}
+
+fn default_vencrypt_subtypes() -> Vec<VncVeNCryptSubtype> {
+    vec![
+        VncVeNCryptSubtype::X509Vnc,
+        VncVeNCryptSubtype::X509Plain,
+        VncVeNCryptSubtype::X509None,
+    ]
 }
 
 impl VncConfig {
@@ -147,6 +162,7 @@ impl VncConfig {
                 VncSecurityType::VncAuth,
                 VncSecurityType::None,
             ],
+            preferred_vencrypt_subtypes: default_vencrypt_subtypes(),
             preferred_encodings: vec![
                 VncEncoding::Tight,
                 VncEncoding::JpegQualityHigh,
@@ -568,6 +584,25 @@ impl VncSession {
         self.server_init.as_ref()
     }
 
+    async fn apply_server_init<S>(
+        &mut self,
+        stream: &mut S,
+        init: VncServerInit,
+    ) -> Result<VncServerInit>
+    where
+        S: AsyncWrite + Unpin,
+    {
+        let pf_msg = encode_set_pixel_format(PixelFormat::rgba32_le());
+        stream.write_all(&pf_msg).await?;
+        let enc_msg = encode_set_encodings(&self.config.preferred_encodings);
+        stream.write_all(&enc_msg).await?;
+        let req = encode_framebuffer_update_request(false, 0, 0, init.width, init.height);
+        stream.write_all(&req).await?;
+        stream.flush().await?;
+        self.server_init = Some(init.clone());
+        Ok(init)
+    }
+
     /// 在已有异步流上完成 `None` 安全类型的完整初始化并发送首选编码与首帧请求。
     pub async fn handshake_none<S>(&mut self, stream: &mut S) -> Result<VncServerInit>
     where
@@ -581,15 +616,47 @@ impl VncSession {
         }
         read_security_result(stream).await?;
         let init = exchange_init(stream, self.config.shared_session).await?;
-        let pf_msg = encode_set_pixel_format(PixelFormat::rgba32_le());
-        stream.write_all(&pf_msg).await?;
-        let enc_msg = encode_set_encodings(&self.config.preferred_encodings);
-        stream.write_all(&enc_msg).await?;
-        let req = encode_framebuffer_update_request(false, 0, 0, init.width, init.height);
-        stream.write_all(&req).await?;
-        stream.flush().await?;
-        self.server_init = Some(init.clone());
-        Ok(init)
+        self.apply_server_init(stream, init).await
+    }
+
+    /// 在已有异步流上完成 VeNCrypt 握手、TLS（如适用）、子类型认证与初始化。
+    pub async fn handshake_vencrypt<S>(
+        &mut self,
+        mut stream: S,
+        credentials: &VncCredentials,
+        tls: &VncTlsConfig,
+    ) -> Result<VncTransport<S>>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        let security = negotiate_rfb_3_8(&mut stream, &self.config.preferred_security).await?;
+        if security != VncSecurityType::VeNCrypt {
+            return Err(CoreError::Protocol(format!(
+                "server selected {security:?} security instead of VeNCrypt"
+            )));
+        }
+        let subtype =
+            negotiate_vencrypt(&mut stream, &self.config.preferred_vencrypt_subtypes).await?;
+        let mut transport = match subtype {
+            VncVeNCryptSubtype::Plain => VncTransport::Plain(stream),
+            VncVeNCryptSubtype::TlsNone
+            | VncVeNCryptSubtype::TlsVnc
+            | VncVeNCryptSubtype::TlsPlain => {
+                return Err(CoreError::Unimplemented(
+                    "anonymous TLS VeNCrypt subtypes are not supported; use X.509 subtypes",
+                ));
+            }
+            VncVeNCryptSubtype::X509None
+            | VncVeNCryptSubtype::X509Vnc
+            | VncVeNCryptSubtype::X509Plain => {
+                let tls_stream = upgrade_vencrypt_tls(stream, &self.config.host, tls).await?;
+                VncTransport::Tls(Box::new(tls_stream))
+            }
+        };
+        authenticate_vencrypt(&mut transport, subtype, credentials).await?;
+        let init = exchange_init(&mut transport, self.config.shared_session).await?;
+        self.apply_server_init(&mut transport, init).await?;
+        Ok(transport)
     }
 
     pub async fn connect(&mut self) -> Result<()> {
