@@ -4,11 +4,15 @@
 //! 本模块实现完整的 RFB 3.8 握手、初始化及常用客户端/服务端消息编解码。
 
 pub mod framebuffer;
+pub mod rsa_aes;
 pub mod tight;
 pub mod vencrypt;
 pub mod zrle;
 
 pub use framebuffer::Framebuffer;
+pub use rsa_aes::{
+    read_rsa_aes_server_key, RsaAesParams, RsaAesServerKey, VncRsaAesStream, VncRsaAesTransport,
+};
 pub use tight::TightDecoderState;
 pub use vencrypt::{
     authenticate_vencrypt, certificate_sha256, negotiate_vencrypt, upgrade_vencrypt_tls,
@@ -42,8 +46,11 @@ pub const MSG_SERVER_CUT_TEXT: u8 = 3;
 pub enum VncSecurityType {
     None = 1,
     VncAuth = 2,
-    VeNCrypt = 19,
     RsaAes = 5,
+    RsaAesNoEncrypt = 6,
+    VeNCrypt = 19,
+    RsaAes256 = 129,
+    RsaAes256NoEncrypt = 130,
 }
 
 /// VNC 像素编码优先级。
@@ -159,7 +166,10 @@ impl VncConfig {
             port: DEFAULT_VNC_PORT,
             preferred_security: vec![
                 VncSecurityType::VeNCrypt,
+                VncSecurityType::RsaAes256,
                 VncSecurityType::RsaAes,
+                VncSecurityType::RsaAes256NoEncrypt,
+                VncSecurityType::RsaAesNoEncrypt,
                 VncSecurityType::VncAuth,
                 VncSecurityType::None,
             ],
@@ -676,6 +686,34 @@ impl VncSession {
             }
         };
         authenticate_vencrypt(&mut transport, subtype, credentials).await?;
+        let init = exchange_init(&mut transport, self.config.shared_session).await?;
+        self.apply_server_init(&mut transport, init).await?;
+        Ok(transport)
+    }
+
+    /// 在已有异步流上完成 RSA-AES（RA2/RA2ne/RA2_256/RA2ne_256）握手、认证与初始化。
+    ///
+    /// `verify_host_key` 在读取服务端 RSA 公钥后、发送客户端密钥前调用，供调用方
+    /// 实现 TOFU/指纹固定；校验失败应返回错误中止握手。
+    pub async fn handshake_rsa_aes<S, F>(
+        &mut self,
+        mut stream: S,
+        credentials: &VncCredentials,
+        verify_host_key: F,
+    ) -> Result<VncRsaAesTransport<S>>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+        F: FnOnce(&RsaAesServerKey) -> Result<()>,
+    {
+        let security = negotiate_rfb_3_8(&mut stream, &self.config.preferred_security).await?;
+        let Some(params) = RsaAesParams::for_security_type(security) else {
+            return Err(CoreError::Protocol(format!(
+                "server selected {security:?} security instead of RSA-AES"
+            )));
+        };
+        let mut transport =
+            rsa_aes::authenticate_rsa_aes(stream, params, credentials, verify_host_key).await?;
+        read_security_result(&mut transport).await?;
         let init = exchange_init(&mut transport, self.config.shared_session).await?;
         self.apply_server_init(&mut transport, init).await?;
         Ok(transport)
