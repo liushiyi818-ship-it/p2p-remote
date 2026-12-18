@@ -12,7 +12,8 @@ pub use framebuffer::Framebuffer;
 pub use tight::TightDecoderState;
 pub use vencrypt::{
     authenticate_vencrypt, certificate_sha256, negotiate_vencrypt, upgrade_vencrypt_tls,
-    VncCredentials, VncTlsConfig, VncTlsStream, VncTlsTrust, VncTransport, VncVeNCryptSubtype,
+    vnc_auth_exchange, vnc_auth_response, VncCredentials, VncTlsConfig, VncTlsStream, VncTlsTrust,
+    VncTransport, VncVeNCryptSubtype,
 };
 pub use zrle::{CpixelCodec, ZrleDecoderState};
 
@@ -619,6 +620,27 @@ impl VncSession {
         self.apply_server_init(stream, init).await
     }
 
+    /// 在已有异步流上完成标准 VNC 认证（RFB security type 2）与初始化。
+    pub async fn handshake_vnc_auth<S>(
+        &mut self,
+        stream: &mut S,
+        password: &str,
+    ) -> Result<VncServerInit>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        let sec = negotiate_rfb_3_8(stream, &self.config.preferred_security).await?;
+        if sec != VncSecurityType::VncAuth {
+            return Err(CoreError::Protocol(format!(
+                "server selected {sec:?} security instead of VncAuth"
+            )));
+        }
+        vnc_auth_exchange(stream, password).await?;
+        read_security_result(stream).await?;
+        let init = exchange_init(stream, self.config.shared_session).await?;
+        self.apply_server_init(stream, init).await
+    }
+
     /// 在已有异步流上完成 VeNCrypt 握手、TLS（如适用）、子类型认证与初始化。
     pub async fn handshake_vencrypt<S>(
         &mut self,
@@ -1182,6 +1204,160 @@ mod tests {
             assert_eq!(fb.pixel_at(2, 1), Some([255, 0, 0, 255]));
             assert_eq!(fb.pixel_at(3, 1), Some([0, 0, 255, 255]));
 
+            srv.await.unwrap();
+        });
+    }
+
+    fn vnc_auth_config(host: &str) -> VncConfig {
+        let mut cfg = VncConfig::lan_default(host);
+        cfg.preferred_security = vec![VncSecurityType::VncAuth];
+        cfg
+    }
+
+    #[test]
+    fn vnc_auth_handshake_over_duplex() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let (mut client, mut server) = duplex(1024);
+            let cfg = vnc_auth_config("vnc-auth.local");
+            let challenge: [u8; 16] = std::array::from_fn(|i| i as u8);
+            let expected = vnc_auth_response("pass12", &challenge).unwrap();
+
+            let srv = tokio::spawn(async move {
+                server.write_all(RFB_VERSION_3_8).await.unwrap();
+                let mut cver = [0u8; 12];
+                server.read_exact(&mut cver).await.unwrap();
+                assert_eq!(&cver, RFB_VERSION_3_8);
+
+                server
+                    .write_all(&[1, VncSecurityType::VncAuth as u8])
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    server.read_u8().await.unwrap(),
+                    VncSecurityType::VncAuth as u8
+                );
+                server.write_all(&challenge).await.unwrap();
+                let mut resp = [0u8; 16];
+                server.read_exact(&mut resp).await.unwrap();
+                assert_eq!(resp, expected);
+                server.write_u32(0).await.unwrap();
+
+                assert_eq!(server.read_u8().await.unwrap(), 1); // shared=true
+                server.write_u16(1280).await.unwrap();
+                server.write_u16(720).await.unwrap();
+                server
+                    .write_all(&PixelFormat::rgba32_le().to_bytes())
+                    .await
+                    .unwrap();
+                let name = b"TigerVNC";
+                server.write_u32(name.len() as u32).await.unwrap();
+                server.write_all(name).await.unwrap();
+
+                let mut pf_msg = [0u8; 20];
+                server.read_exact(&mut pf_msg).await.unwrap();
+                assert_eq!(pf_msg[0], MSG_SET_PIXEL_FORMAT);
+                let mut enc_hdr = [0u8; 4];
+                server.read_exact(&mut enc_hdr).await.unwrap();
+                assert_eq!(enc_hdr[0], MSG_SET_ENCODINGS);
+                let enc_count = u16::from_be_bytes([enc_hdr[2], enc_hdr[3]]) as usize;
+                let mut enc_body = vec![0u8; enc_count * 4];
+                server.read_exact(&mut enc_body).await.unwrap();
+                let mut req_msg = [0u8; 10];
+                server.read_exact(&mut req_msg).await.unwrap();
+                assert_eq!(req_msg[0], MSG_FRAMEBUFFER_UPDATE_REQUEST);
+            });
+
+            let mut session = VncSession::new(cfg);
+            let init = session
+                .handshake_vnc_auth(&mut client, "pass12")
+                .await
+                .unwrap();
+            assert_eq!(init.width, 1280);
+            assert_eq!(init.height, 720);
+            assert_eq!(init.name, "TigerVNC");
+            assert_eq!(session.server_init(), Some(&init));
+            srv.await.unwrap();
+        });
+    }
+
+    #[test]
+    fn vnc_auth_handshake_reports_security_failure() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let (mut client, mut server) = duplex(1024);
+            let cfg = vnc_auth_config("vnc-auth-fail.local");
+
+            let srv = tokio::spawn(async move {
+                server.write_all(RFB_VERSION_3_8).await.unwrap();
+                let mut cver = [0u8; 12];
+                server.read_exact(&mut cver).await.unwrap();
+                server
+                    .write_all(&[1, VncSecurityType::VncAuth as u8])
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    server.read_u8().await.unwrap(),
+                    VncSecurityType::VncAuth as u8
+                );
+                server.write_all(&[0u8; 16]).await.unwrap();
+                let mut resp = [0u8; 16];
+                server.read_exact(&mut resp).await.unwrap();
+                server.write_u32(1).await.unwrap();
+                let reason = b"Authentication failed";
+                server.write_u32(reason.len() as u32).await.unwrap();
+                server.write_all(reason).await.unwrap();
+            });
+
+            let mut session = VncSession::new(cfg);
+            let err = session
+                .handshake_vnc_auth(&mut client, "wrong-pass")
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&err, CoreError::Protocol(msg) if msg.contains("Authentication failed")),
+                "unexpected error: {err:?}"
+            );
+            assert!(session.server_init().is_none());
+            srv.await.unwrap();
+        });
+    }
+
+    #[test]
+    fn vnc_auth_handshake_rejects_other_selected_security() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let (mut client, mut server) = duplex(1024);
+            let cfg = VncConfig::lan_default("vnc-sec.local");
+
+            let srv = tokio::spawn(async move {
+                server.write_all(RFB_VERSION_3_8).await.unwrap();
+                let mut cver = [0u8; 12];
+                server.read_exact(&mut cver).await.unwrap();
+                server
+                    .write_all(&[
+                        2,
+                        VncSecurityType::VeNCrypt as u8,
+                        VncSecurityType::VncAuth as u8,
+                    ])
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    server.read_u8().await.unwrap(),
+                    VncSecurityType::VeNCrypt as u8
+                );
+            });
+
+            let mut session = VncSession::new(cfg);
+            let err = session
+                .handshake_vnc_auth(&mut client, "pass12")
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&err, CoreError::Protocol(msg) if msg.contains("instead of VncAuth")),
+                "unexpected error: {err:?}"
+            );
+            assert!(session.server_init().is_none());
             srv.await.unwrap();
         });
     }
