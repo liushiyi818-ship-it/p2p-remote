@@ -1554,6 +1554,7 @@ dependencies = [
  "flate2",
  "jpeg-decoder",
  "pr-core",
+ "pr-net",
  "rand 0.8.8",
  "rsa",
  "rustls",

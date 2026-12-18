@@ -102,6 +102,11 @@ impl RsaAesServerKey {
         hex_string(&self.fingerprint_sha256)
     }
 
+    /// 完整公钥块的原始 SHA-256 指纹字节。
+    pub fn fingerprint_sha256(&self) -> [u8; 32] {
+        self.fingerprint_sha256
+    }
+
     /// TigerVNC/RealVNC 展示格式：SHA-1 前 8 字节，`xx-xx-...`。
     pub fn realvnc_fingerprint(&self) -> String {
         self.fingerprint_sha1[..8]

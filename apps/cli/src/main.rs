@@ -1,17 +1,20 @@
 use std::net::{SocketAddr, ToSocketAddrs};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::Context;
 use clap::{Parser, Subcommand};
 use pr_apple::perform_handshake;
-use pr_core::ProtocolKind;
+use pr_core::{CoreError, ProtocolKind};
 use pr_discovery::discover_lan;
 use pr_ffi::{DeviceProfile, DeviceStore};
 use pr_net::connect_tcp_with_timeout;
 use pr_rdp::{RdpConfig, RdpSession, DEFAULT_RDP_PORT};
 use pr_ssh::{read_ssh_banner, DEFAULT_SSH_PORT};
-use pr_vnc::{negotiate_rfb_3_8, VncConfig, DEFAULT_VNC_PORT};
+use pr_vnc::{
+    negotiate_rfb_3_8, Framebuffer, RsaAesServerKey, VncAuthConfig, VncConfig, VncCredentials,
+    VncEncoding, VncEvent, VncSecurityType, VncTcpClient, VncTlsConfig, DEFAULT_VNC_PORT,
+};
 use tracing::info;
 
 #[derive(Debug, Parser)]
@@ -58,6 +61,38 @@ enum Commands {
         /// VNC 端口
         #[arg(short, long, default_value_t = DEFAULT_VNC_PORT)]
         port: u16,
+    },
+    /// 连接标准 VNC 服务端并完成认证/解码（真实服务端联调）
+    VncConnect {
+        /// 主机名或 IP
+        host: String,
+        /// VeNCrypt Plain / RSA-AES UserPass 用户名
+        #[arg(short, long)]
+        user: Option<String>,
+        /// VNC 端口
+        #[arg(short, long, default_value_t = DEFAULT_VNC_PORT)]
+        port: u16,
+        /// 从该环境变量读取密码（不落盘、不出现在命令行历史）
+        #[arg(long, default_value = "VNC_PASSWORD")]
+        password_env: String,
+        /// 限制安全类型优先级（逗号分隔：vencrypt,ra2_256,ra2,ra2ne_256,ra2ne,vnc-auth,none）
+        #[arg(long, value_delimiter = ',')]
+        security: Vec<String>,
+        /// VeNCrypt TLS 服务器证书 SHA-256 固定指纹（64 位十六进制，可逗号分隔）
+        #[arg(long = "tls-cert-sha256", value_delimiter = ',')]
+        tls_cert_sha256: Vec<String>,
+        /// RSA-AES 服务端公钥 SHA-256 固定指纹（64 位十六进制，可逗号分隔）
+        #[arg(long = "rsa-host-key-sha256", value_delimiter = ',')]
+        rsa_host_key_sha256: Vec<String>,
+        /// 收到指定数量 FramebufferUpdate 后结束（0 = 仅握手与认证）
+        #[arg(long, default_value_t = 1)]
+        frames: u32,
+        /// 单步连接/握手/读取消息超时（秒）
+        #[arg(long, default_value_t = 10)]
+        timeout_secs: u64,
+        /// 将最后一帧保存为 PPM(P6) 供目视核对
+        #[arg(long)]
+        dump_ppm: Option<PathBuf>,
     },
     /// 探测局域网 SSH 服务端 banner（RFC 4253）
     ProbeSsh {
@@ -135,6 +170,85 @@ fn resolve_addr(host: &str, port: u16) -> anyhow::Result<SocketAddr> {
         .with_context(|| format!("no socket address resolved for {host}:{port}"))
 }
 
+fn parse_vnc_security_token(token: &str) -> anyhow::Result<VncSecurityType> {
+    let normalized: String = token
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect();
+    match normalized.as_str() {
+        "vencrypt" => Ok(VncSecurityType::VeNCrypt),
+        "rsaaes" | "ra2" => Ok(VncSecurityType::RsaAes),
+        "rsaaesnoencrypt" | "ra2ne" => Ok(VncSecurityType::RsaAesNoEncrypt),
+        "rsaaes256" | "ra2256" => Ok(VncSecurityType::RsaAes256),
+        "rsaaes256noencrypt" | "ra2ne256" | "ra2256ne" => {
+            Ok(VncSecurityType::RsaAes256NoEncrypt)
+        }
+        "vncauth" => Ok(VncSecurityType::VncAuth),
+        "none" => Ok(VncSecurityType::None),
+        _ => anyhow::bail!(
+            "unsupported VNC security type '{token}', expected vencrypt|ra2_256|ra2|ra2ne_256|ra2ne|vnc-auth|none"
+        ),
+    }
+}
+
+fn parse_vnc_security_list(values: &[String]) -> anyhow::Result<Vec<VncSecurityType>> {
+    let mut out = Vec::new();
+    for value in values {
+        for token in value.split(',') {
+            let token = token.trim();
+            if !token.is_empty() {
+                out.push(parse_vnc_security_token(token)?);
+            }
+        }
+    }
+    if out.is_empty() {
+        anyhow::bail!("--security requires at least one VNC security type");
+    }
+    Ok(out)
+}
+
+fn parse_sha256_values(values: &[String], label: &str) -> anyhow::Result<Vec<[u8; 32]>> {
+    let mut out = Vec::new();
+    for value in values {
+        for raw in value.split(',') {
+            let cleaned: String = raw
+                .trim()
+                .chars()
+                .filter(|c| *c != ':' && *c != '-' && !c.is_whitespace())
+                .collect();
+            if cleaned.is_empty() {
+                continue;
+            }
+            if cleaned.len() != 64 || !cleaned.chars().all(|c| c.is_ascii_hexdigit()) {
+                anyhow::bail!("{label} must be a 64-character hex SHA-256 fingerprint");
+            }
+            let mut digest = [0u8; 32];
+            for (i, byte) in digest.iter_mut().enumerate() {
+                *byte = u8::from_str_radix(&cleaned[i * 2..i * 2 + 2], 16)
+                    .with_context(|| format!("invalid hex in {label}"))?;
+            }
+            out.push(digest);
+        }
+    }
+    Ok(out)
+}
+
+fn format_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn save_ppm(path: &Path, fb: &Framebuffer) -> anyhow::Result<()> {
+    let (width, height) = (fb.width(), fb.height());
+    let mut out = Vec::with_capacity(32 + width as usize * height as usize * 3);
+    out.extend_from_slice(format!("P6\n{width} {height}\n255\n").as_bytes());
+    for pixel in fb.as_bytes().chunks_exact(4) {
+        out.extend_from_slice(&pixel[..3]);
+    }
+    std::fs::write(path, out).with_context(|| format!("failed to write {}", path.display()))?;
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
@@ -182,6 +296,129 @@ async fn main() -> anyhow::Result<()> {
             let cfg = VncConfig::lan_default(&host);
             let sec = negotiate_rfb_3_8(&mut stream, &cfg.preferred_security).await?;
             println!("VNC Probe OK -> {host}:{port}, selected_security={sec:?}");
+        }
+        Commands::VncConnect {
+            host,
+            user,
+            port,
+            password_env,
+            security,
+            tls_cert_sha256,
+            rsa_host_key_sha256,
+            frames,
+            timeout_secs,
+            dump_ppm,
+        } => {
+            let addr = resolve_addr(&host, port)?;
+            let mut cfg = VncConfig::lan_default(&host);
+            cfg.port = port;
+            if !security.is_empty() {
+                cfg.preferred_security = parse_vnc_security_list(&security)?;
+            }
+            let password = match std::env::var(&password_env) {
+                Ok(value) => Some(value),
+                Err(std::env::VarError::NotPresent) => None,
+                Err(err) => anyhow::bail!("failed to read password env {password_env}: {err}"),
+            };
+            let credentials = password.map(|p| VncCredentials::new(user.unwrap_or_default(), p));
+            let tls_pins = parse_sha256_values(&tls_cert_sha256, "--tls-cert-sha256")?;
+            let tls = if tls_pins.is_empty() {
+                VncTlsConfig::system_roots()
+            } else {
+                VncTlsConfig::pinned_sha256(tls_pins)
+            };
+            let auth = VncAuthConfig { credentials, tls };
+            let rsa_pins = parse_sha256_values(&rsa_host_key_sha256, "--rsa-host-key-sha256")?;
+            let verify_rsa_host_key = move |key: &RsaAesServerKey| {
+                let fingerprint = key.fingerprint_sha256();
+                if rsa_pins.is_empty() {
+                    return Err(CoreError::Auth(format!(
+                        "RSA-AES host key fingerprint {} (RealVNC display: {}); verify and retry with --rsa-host-key-sha256 {}",
+                        key.fingerprint_sha256_hex(),
+                        key.realvnc_fingerprint(),
+                        key.fingerprint_sha256_hex()
+                    )));
+                }
+                if rsa_pins.contains(&fingerprint) {
+                    Ok(())
+                } else {
+                    Err(CoreError::Auth(format!(
+                        "RSA-AES host key fingerprint mismatch: {}",
+                        key.fingerprint_sha256_hex()
+                    )))
+                }
+            };
+
+            let timeout = Duration::from_secs(timeout_secs.max(1));
+            info!(%host, %addr, security = ?cfg.preferred_security, frames, "connecting VNC server");
+            let mut client = VncTcpClient::connect_with_timeout(
+                addr,
+                cfg,
+                &auth,
+                verify_rsa_host_key,
+                timeout,
+            )
+            .await
+            .with_context(|| {
+                format!(
+                    "VNC connect/auth failed for {host}:{port} (set {password_env} for password auth)"
+                )
+            })?;
+            let init = client.server_init().clone();
+            println!(
+                "VNC Connect OK -> {host}:{port}, security={:?}, encrypted={}, desktop=\"{}\" {}x{}",
+                client.security_type(),
+                client.is_encrypted(),
+                init.name,
+                init.width,
+                init.height
+            );
+            if let Some(cert_fp) = client.peer_certificate_sha256() {
+                println!("VeNCrypt TLS cert SHA-256: {}", format_hex(&cert_fp));
+            }
+            if frames == 0 {
+                client.close().await?;
+                return Ok(());
+            }
+
+            let mut received = 0u32;
+            while received < frames {
+                let message = tokio::time::timeout(timeout, client.read_server_message())
+                    .await
+                    .with_context(|| {
+                        format!("timed out after {timeout_secs}s waiting for VNC server message")
+                    })??;
+                match message {
+                    Some(VncEvent::FramebufferUpdated { rectangles }) => {
+                        received += 1;
+                        let (width, height) = {
+                            let fb = client.framebuffer();
+                            (fb.width(), fb.height())
+                        };
+                        println!(
+                            "Frame {received}/{frames}: {width}x{height}, rectangles={}",
+                            rectangles.len()
+                        );
+                        if received < frames {
+                            let resized = rectangles
+                                .iter()
+                                .any(|r| r.encoding == VncEncoding::DesktopSize as i32);
+                            client.request_framebuffer_update(!resized).await?;
+                        } else if let Some(path) = &dump_ppm {
+                            save_ppm(path, client.framebuffer())?;
+                            println!("Saved last frame -> {}", path.display());
+                        }
+                    }
+                    Some(VncEvent::Bell) => println!("Bell"),
+                    Some(VncEvent::ClipboardText(text)) => {
+                        println!("Clipboard: {text}");
+                    }
+                    None => anyhow::bail!(
+                        "VNC server closed connection after {received}/{frames} frame(s)"
+                    ),
+                }
+            }
+            client.close().await?;
         }
         Commands::ProbeSsh { host, port } => {
             let addr = resolve_addr(&host, port)?;

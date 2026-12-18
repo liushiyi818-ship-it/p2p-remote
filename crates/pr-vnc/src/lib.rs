@@ -3,12 +3,14 @@
 //! 支持目标：VNC auth、VeNCrypt/TLS、RSA-AES、Tight / ZRLE（兼容 wayvnc / TigerVNC / RealVNC）。
 //! 本模块实现完整的 RFB 3.8 握手、初始化及常用客户端/服务端消息编解码。
 
+pub mod client;
 pub mod framebuffer;
 pub mod rsa_aes;
 pub mod tight;
 pub mod vencrypt;
 pub mod zrle;
 
+pub use client::{VncAuthConfig, VncClient, VncClientTransport, VncTcpClient};
 pub use framebuffer::Framebuffer;
 pub use rsa_aes::{
     read_rsa_aes_server_key, RsaAesParams, RsaAesServerKey, VncRsaAesStream, VncRsaAesTransport,
@@ -599,6 +601,22 @@ pub enum VncEvent {
     ClipboardText(String),
 }
 
+impl VncEvent {
+    pub fn is_framebuffer_update(&self) -> bool {
+        matches!(self, Self::FramebufferUpdated { .. })
+    }
+
+    pub fn contains_desktop_size(&self) -> bool {
+        matches!(
+            self,
+            Self::FramebufferUpdated { rectangles }
+                if rectangles
+                    .iter()
+                    .any(|rect| rect.encoding == VncEncoding::DesktopSize as i32)
+        )
+    }
+}
+
 /// VNC 会话封装。
 #[derive(Debug)]
 pub struct VncSession {
@@ -630,7 +648,7 @@ impl VncSession {
         self.framebuffer.as_ref()
     }
 
-    async fn apply_server_init<S>(
+    pub(crate) async fn apply_server_init<S>(
         &mut self,
         stream: &mut S,
         init: VncServerInit,
@@ -821,15 +839,8 @@ impl VncSession {
             let Some(event) = self.read_server_message(stream).await? else {
                 return Ok(());
             };
-            let resized = matches!(
-                &event,
-                VncEvent::FramebufferUpdated { rectangles }
-                    if rectangles
-                        .iter()
-                        .any(|rect| rect.encoding == VncEncoding::DesktopSize as i32)
-            );
-            let is_update = matches!(event, VncEvent::FramebufferUpdated { .. });
-            if is_update {
+            let resized = event.contains_desktop_size();
+            if event.is_framebuffer_update() {
                 let fb = self
                     .framebuffer
                     .as_ref()
