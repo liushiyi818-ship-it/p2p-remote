@@ -10,7 +10,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-当前离线验证基线：**65 / 65** Rust 单元测试与集成测试全部通过。
+当前离线验证基线：**72 / 72** Rust 单元测试与集成测试全部通过。
 
 ## 2. 局域网多协议探测（`prdesk`）
 
@@ -54,5 +54,5 @@ flutter test
 - [x] `crates/pr-discovery`：已接入纯 Rust `mdns-sd` 0.23（`Apache-2.0 OR MIT`）
 - [x] `crates/pr-rdp`：已接入 `ironrdp` 0.18 真实 TPKT/X.224 `ConnectionRequest` / `ConnectionConfirm` 编解码与协商流程，待补 TLS/NLA 传输
 - [x] `crates/pr-ssh`：已接入 `russh` 0.66（`ring` 后端，`Apache-2.0`）、隧道/PTY 管理与 RFC 4253 banner 读取，待补 interactive auth/PTY 循环
-- [x] `crates/pr-vnc`：已实现 RFB 3.8 握手、常用消息编解码、`Framebuffer`（`Raw`/`CopyRect`/`DesktopSize`）、`Tight` 控制字节/紧凑长度/密钥位序规整，以及 `TightDecoderState` 4 条持久化 zlib 流驱动的 `Tight Fill` 与 `Tight Basic`（Copy/调色板/Gradient）解码，待补 ZRLE、JPEG 子编码与 VeNCrypt/TLS
+- [x] `crates/pr-vnc`：已实现 RFB 3.8 握手、常用消息编解码、`Framebuffer`（`Raw`/`CopyRect`/`DesktopSize`）、`Tight` 控制字节/紧凑长度/密钥位序规整，`TightDecoderState` 4 条持久化 zlib 流驱动的 `Tight Fill` 与 `Tight Basic`（Copy/调色板/Gradient）解码，以及 `ZrleDecoderState`（持久 zlib 流、按协商像素格式解析 CPIXEL、64×64 tile 的 Raw/Solid/Packed Palette/Plain RLE/Palette RLE，`VncDecoderState` 统一复用），待补 Tight JPEG 子编码与 VeNCrypt/TLS
 - [x] `apps/flutter`：已完成设备库（扫描/筛选/增删）、远程会话页（手势/粘性修饰键/分辨率切换）、SSH 终端页占位、客户端设置页、TOFU 主机指纹确认弹窗及基础测试文件
