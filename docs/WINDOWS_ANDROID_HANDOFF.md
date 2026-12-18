@@ -10,21 +10,29 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-## 2. 局域网 Mac 真机联调步骤
+当前离线验证基线：**60 / 60** Rust 单元测试与集成测试全部通过。
 
-1. 在测试 Mac 上打开「系统设置 → 通用 → 共享 → 屏幕共享」，准备测试账号。
-2. 先扫描局域网设备：
-   ```bash
-   cargo run -p prdesk -- list
-   ```
-3. 再运行握手探测：
-   ```bash
-   cargo run -p prdesk -- connect <mac-ip-or-host> -u <username> --h264-only
-   ```
-4. 如需抓包对照解密记录层（核实 `0x1c` / `0x1d` / `0x450`–`0x456` 线缆字节序）：
-   ```bash
-   cargo run -p pr-pcap -- capture.pcap --port 5900 --key-hex <32hex> --iv-hex <32hex>
-   ```
+## 2. 局域网多协议探测（`prdesk`）
+
+```bash
+# mDNS 局域网发现（_rfb._tcp / _rdp._tcp）
+cargo run -p prdesk -- list
+
+# Apple 屏幕共享握手探测（默认强制 H.264 4:2:0 / payload 123）
+cargo run -p prdesk -- connect <mac-ip-or-host> -u <username> --h264-only
+
+# Windows RDP X.224 安全协商探测
+cargo run -p prdesk -- probe-rdp <win-ip-or-host> -u <username>
+
+# 标准 VNC（RFB 3.8）握手探测
+cargo run -p prdesk -- probe-vnc <vnc-ip-or-host>
+
+# SSH 服务端 banner 探测（RFC 4253）
+cargo run -p prdesk -- probe-ssh <ssh-ip-or-host>
+
+# 如需抓包对照解密记录层（核实 0x1c / 0x1d / 0x450–0x456 线缆字节序）
+cargo run -p pr-pcap -- capture.pcap --port 5900 --key-hex <32hex> --iv-hex <32hex>
+```
 
 ## 3. 补齐 Windows & Android Flutter 原生工程
 
@@ -34,15 +42,17 @@ cargo test --workspace
 cd apps/flutter
 flutter create --platforms=windows,android .
 flutter pub get
+flutter test
 ```
 
 随后按以下顺序接入原生能力：
+- **FFI 绑定**：依据已就绪的 `apps/flutter/flutter_rust_bridge.yaml` 运行 `flutter_rust_bridge_codegen generate`，替换 `apps/flutter/lib/src/bridge/pr_ffi_api.dart` 中的 `MockPrFfiBridge`（对接 `discover_lan_devices`、`SessionManager`、`encode_input_for_protocol`、`verify_host_key_tofu`）。
 - **Windows**：将 `crates/pr-decode/src/windows.rs` 接到 D3D11VA / MediaFoundation 或 FFmpeg，经 `TextureRegistrar` 注册共享纹理句柄（`ExternalTextureHandle::D3d11SharedHandle`）。
 - **Android**：将 `crates/pr-decode/src/android.rs` 经 JNI 接到 `MediaCodec`（默认 H.264 4:2:0 / payload 123），直出 `SurfaceTexture`（`ExternalTextureHandle::AndroidSurfaceTexture`）。
-- **FFI 绑定**：使用 `flutter_rust_bridge` 替换 `apps/flutter/lib/src/bridge/pr_ffi_api.dart` 中的 `MockPrFfiBridge`，对接 `crates/pr-ffi` 的 `discover_lan_devices`、`SessionManager`、`encode_input_for_protocol`。
 
-## 4. 第三方协议库接入进度（M2）
+## 4. 模块接入进度（M2）
 - [x] `crates/pr-discovery`：已接入纯 Rust `mdns-sd` 0.23（`Apache-2.0 OR MIT`）
-- [x] `crates/pr-rdp`：已接入 `ironrdp` 0.18 PDU 类型（`MIT OR Apache-2.0`），待补 live TCP/TLS/NLA 传输
-- [x] `crates/pr-ssh`：已接入 `russh` 0.66（`ring` 后端，`Apache-2.0`）与隧道/PTY 管理，待补 interactive auth/PTY 循环
-- [x] `crates/pr-vnc`：已实现 RFB 3.8 握手、初始化及客户端/服务端常用消息编解码，待补 Tight/ZRLE 像素解码与 VeNCrypt/TLS
+- [x] `crates/pr-rdp`：已接入 `ironrdp` 0.18 真实 TPKT/X.224 `ConnectionRequest` / `ConnectionConfirm` 编解码与协商流程，待补 TLS/NLA 传输
+- [x] `crates/pr-ssh`：已接入 `russh` 0.66（`ring` 后端，`Apache-2.0`）、隧道/PTY 管理与 RFC 4253 banner 读取，待补 interactive auth/PTY 循环
+- [x] `crates/pr-vnc`：已实现 RFB 3.8 握手、常用消息编解码、`Framebuffer`（`Raw`/`CopyRect`/`DesktopSize`）、`Tight` 控制字节/紧凑长度与密钥位序规整，待补 zlib 流解压与 VeNCrypt/TLS
+- [x] `apps/flutter`：已完成设备库（扫描/筛选/增删）、远程会话页（手势/粘性修饰键/分辨率切换）、SSH 终端页占位、客户端设置页、TOFU 主机指纹确认弹窗及基础测试文件

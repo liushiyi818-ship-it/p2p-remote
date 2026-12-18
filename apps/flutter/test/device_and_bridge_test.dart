@@ -3,6 +3,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:p2p_remote_flutter/src/bridge/pr_ffi_api.dart';
 import 'package:p2p_remote_flutter/src/models/device.dart';
 import 'package:p2p_remote_flutter/src/ui/device_list_page.dart';
+import 'package:p2p_remote_flutter/src/ui/host_trust_dialog.dart';
+import 'package:p2p_remote_flutter/src/ui/settings_page.dart';
 
 void main() {
   test('DiscoveredDevice parses Rust FFI JSON and converts to RemoteDevice', () {
@@ -55,5 +57,54 @@ void main() {
 
     expect(find.text('Windows 11 工作站'), findsOneWidget);
     expect(find.text('Mac mini（局域网测试机）'), findsNothing);
+  });
+
+  testWidgets('SettingsPage updates ClientSettings callback', (tester) async {
+    ClientSettings latest = const ClientSettings();
+    await tester.pumpWidget(
+      MaterialApp(
+        home: SettingsPage(
+          initialSettings: latest,
+          onChanged: (next) => latest = next,
+        ),
+      ),
+    );
+
+    await tester.tap(find.text('默认强制 H.264 4:2:0'));
+    await tester.pumpAndSettle();
+    expect(latest.defaultH264Only, isFalse);
+  });
+
+  testWidgets('showHostTrustDialog displays mismatch warning and returns false on reject',
+      (tester) async {
+    bool? accepted;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Builder(
+          builder: (ctx) => ElevatedButton(
+            onPressed: () async {
+              accepted = await showHostTrustDialog(
+                ctx,
+                host: 'mac.local',
+                port: 5900,
+                fingerprintSha256: 'new-fp',
+                previousFingerprintSha256: 'old-fp',
+                status: HostTrustStatus.mismatch,
+              );
+            },
+            child: const Text('open'),
+          ),
+        ),
+      ),
+    );
+
+    await tester.tap(find.text('open'));
+    await tester.pumpAndSettle();
+    expect(find.text('警告：主机指纹已变更'), findsOneWidget);
+    expect(find.text('old-fp'), findsOneWidget);
+
+    await tester.tap(find.text('拒绝并断开'));
+    await tester.pumpAndSettle();
+    expect(accepted, isFalse);
   });
 }
