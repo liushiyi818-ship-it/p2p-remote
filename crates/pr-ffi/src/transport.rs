@@ -265,6 +265,69 @@ fn apply_patch(previous: &mut [u8], width: u16, rect: (usize, usize, usize, usiz
     }
 }
 
+/// 待发送音频 PCM 事件上限（事件数与累计 PCM 字节数双阈值）；
+/// 超出时丢弃最早的 PCM 事件，保留音量/关闭等控制事件。
+const MAX_PENDING_AUDIO_PCM_EVENTS: usize = 128;
+const MAX_PENDING_AUDIO_PCM_BYTES: usize = 512 * 1024;
+
+fn push_audio_pcm(
+    inner: &Arc<Mutex<ManagerState>>,
+    id: u64,
+    sample_rate: u32,
+    channels: u16,
+    timestamp: u32,
+    pcm: Vec<i16>,
+) {
+    let incoming_bytes = pcm.len().saturating_mul(std::mem::size_of::<i16>());
+    if incoming_bytes > MAX_PENDING_AUDIO_PCM_BYTES {
+        return;
+    }
+    update_record(inner, id, |rec| {
+        let mut pending_count = 0usize;
+        let mut pending_bytes = 0usize;
+        for event in &rec.events {
+            if let SessionEvent::AudioPcm { pcm, .. } = event {
+                pending_count += 1;
+                pending_bytes = pending_bytes
+                    .saturating_add(pcm.len().saturating_mul(std::mem::size_of::<i16>()));
+            }
+        }
+        let mut drop_oldest = 0usize;
+        let mut result_count = pending_count + 1;
+        let mut result_bytes = pending_bytes.saturating_add(incoming_bytes);
+        for event in &rec.events {
+            if result_count <= MAX_PENDING_AUDIO_PCM_EVENTS
+                && result_bytes <= MAX_PENDING_AUDIO_PCM_BYTES
+            {
+                break;
+            }
+            if let SessionEvent::AudioPcm { pcm, .. } = event {
+                drop_oldest += 1;
+                result_count -= 1;
+                result_bytes = result_bytes
+                    .saturating_sub(pcm.len().saturating_mul(std::mem::size_of::<i16>()));
+            }
+        }
+        if drop_oldest > 0 {
+            let mut remaining = drop_oldest;
+            rec.events.retain(|event| {
+                if remaining > 0 && matches!(event, SessionEvent::AudioPcm { .. }) {
+                    remaining -= 1;
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        rec.events.push(SessionEvent::AudioPcm {
+            sample_rate,
+            channels,
+            timestamp,
+            pcm,
+        });
+    });
+}
+
 fn update_record(
     inner: &Arc<Mutex<ManagerState>>,
     id: u64,
@@ -511,15 +574,13 @@ async fn run_rdp(
                                     timestamp,
                                     pcm,
                                 } => {
-                                    push_event(
+                                    push_audio_pcm(
                                         &inner,
                                         id,
-                                        SessionEvent::AudioPcm {
-                                            sample_rate,
-                                            channels,
-                                            timestamp,
-                                            pcm,
-                                        },
+                                        sample_rate,
+                                        channels,
+                                        timestamp,
+                                        pcm,
                                     );
                                 }
                                 RdpSessionEvent::AudioVolume { left, right } => {
@@ -1111,5 +1172,70 @@ mod tests {
                 rgba: frame,
             }]
         );
+    }
+
+    #[test]
+    fn audio_pcm_backpressure_drops_oldest_and_keeps_control_events() {
+        let (inner, id) = test_state();
+        push_event(&inner, id, SessionEvent::AudioVolume { left: 1, right: 2 });
+        for step in 0..MAX_PENDING_AUDIO_PCM_EVENTS + 5 {
+            push_audio_pcm(&inner, id, 48_000, 2, step as u32, vec![step as i16; 8]);
+            if step == 10 {
+                push_event(&inner, id, SessionEvent::AudioClose);
+            }
+        }
+        let events = drain(&inner, id);
+        assert_eq!(
+            events.first(),
+            Some(&SessionEvent::AudioVolume { left: 1, right: 2 })
+        );
+        assert!(events.contains(&SessionEvent::AudioClose));
+        let timestamps: Vec<u32> = events
+            .iter()
+            .filter_map(|event| match event {
+                SessionEvent::AudioPcm { timestamp, .. } => Some(*timestamp),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(timestamps.len(), MAX_PENDING_AUDIO_PCM_EVENTS);
+        assert_eq!(timestamps.first().copied(), Some(5));
+        assert_eq!(
+            timestamps.last().copied(),
+            Some((MAX_PENDING_AUDIO_PCM_EVENTS + 4) as u32)
+        );
+
+        let large_chunk = vec![0i16; MAX_PENDING_AUDIO_PCM_BYTES / 2];
+        push_audio_pcm(&inner, id, 48_000, 2, 999, large_chunk);
+        let events = drain(&inner, id);
+        assert_eq!(events.len(), 1);
+        assert!(matches!(
+            events.first(),
+            Some(SessionEvent::AudioPcm { timestamp: 999, .. })
+        ));
+
+        let chunk = vec![0i16; 16_384];
+        for step in 0..32 {
+            push_audio_pcm(&inner, id, 48_000, 2, step, chunk.clone());
+        }
+        let events = drain(&inner, id);
+        let timestamps: Vec<u32> = events
+            .iter()
+            .filter_map(|event| match event {
+                SessionEvent::AudioPcm { timestamp, .. } => Some(*timestamp),
+                _ => None,
+            })
+            .collect();
+        let expected_chunks = MAX_PENDING_AUDIO_PCM_BYTES / (16_384 * 2);
+        assert_eq!(timestamps.len(), expected_chunks);
+        assert_eq!(timestamps.first(), Some(&(32 - expected_chunks as u32)));
+        assert_eq!(timestamps.last(), Some(&31));
+        let total_bytes: usize = events
+            .iter()
+            .map(|event| match event {
+                SessionEvent::AudioPcm { pcm, .. } => pcm.len() * 2,
+                _ => 0,
+            })
+            .sum();
+        assert!(total_bytes <= MAX_PENDING_AUDIO_PCM_BYTES);
     }
 }
