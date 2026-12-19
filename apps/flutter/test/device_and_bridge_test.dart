@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:ui' as ui;
 
 import 'package:crypto/crypto.dart';
 import 'package:flutter/gestures.dart';
@@ -168,6 +169,78 @@ void main() {
     );
   });
 
+  test('applyFramePatch merges pixels and rejects invalid regions', () {
+    final buffer = Uint8List(3 * 2 * 4);
+    expect(
+      applyFramePatch(
+        buffer,
+        3,
+        2,
+        SessionFramePatch(
+          x: 1,
+          y: 0,
+          width: 2,
+          height: 2,
+          rgba: Uint8List.fromList([
+            1, 2, 3, 4, 5, 6, 7, 8, //
+            9, 10, 11, 12, 13, 14, 15, 16, //
+          ]),
+        ),
+      ),
+      isTrue,
+    );
+    expect(buffer.sublist(4, 12), [1, 2, 3, 4, 5, 6, 7, 8]);
+    expect(buffer.sublist(16, 24), [9, 10, 11, 12, 13, 14, 15, 16]);
+
+    final snapshot = Uint8List.fromList(buffer);
+    expect(
+      applyFramePatch(
+        buffer,
+        3,
+        2,
+        SessionFramePatch(
+          x: 2,
+          y: 1,
+          width: 2,
+          height: 1,
+          rgba: Uint8List(8),
+        ),
+      ),
+      isFalse,
+    );
+    expect(
+      applyFramePatch(
+        buffer,
+        3,
+        2,
+        SessionFramePatch(
+          x: 0,
+          y: 0,
+          width: 1,
+          height: 1,
+          rgba: Uint8List(3),
+        ),
+      ),
+      isFalse,
+    );
+    expect(
+      applyFramePatch(
+        buffer,
+        4,
+        2,
+        SessionFramePatch(
+          x: 0,
+          y: 0,
+          width: 1,
+          height: 1,
+          rgba: Uint8List(4),
+        ),
+      ),
+      isFalse,
+    );
+    expect(buffer, snapshot);
+  });
+
   testWidgets('SessionPage renders remote framebuffer frames as RawImage',
       (tester) async {
     final bridge = MockPrFfiBridge();
@@ -231,6 +304,55 @@ void main() {
     expect(rawImage.image?.width, 2);
     expect(rawImage.image?.height, 2);
     expect(find.text('已连接'), findsNothing);
+
+    Future<Uint8List?> readPixels() async {
+      final image = tester.widget<RawImage>(find.byType(RawImage)).image;
+      if (image == null) return null;
+      final data = await image.toByteData(format: ui.ImageByteFormat.rawRgba);
+      return data?.buffer.asUint8List();
+    }
+
+    const initialPixels = [
+      255, 0, 0, 255, //
+      0, 255, 0, 255, //
+      0, 0, 255, 255, //
+      255, 255, 255, 255, //
+    ];
+    Uint8List? pixels;
+    await tester.runAsync(() async {
+      pixels = await readPixels();
+    });
+    expect(pixels, initialPixels);
+
+    bridge.emitSessionEvent(
+      1,
+      SessionFramePatch(
+        x: 1,
+        y: 0,
+        width: 1,
+        height: 1,
+        rgba: Uint8List.fromList([10, 20, 30, 255]),
+      ),
+    );
+    await tester.pump(const Duration(milliseconds: 100));
+    await tester.runAsync(() async {
+      for (var i = 0; i < 50; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+        await tester.pump();
+        final current = await readPixels();
+        if (current != null && current[4] == 10) {
+          pixels = current;
+          break;
+        }
+      }
+    });
+    await tester.pump();
+    expect(pixels, [
+      255, 0, 0, 255, //
+      10, 20, 30, 255, //
+      0, 0, 255, 255, //
+      255, 255, 255, 255, //
+    ]);
 
     await tester
         .pumpWidget(MaterialApp(key: UniqueKey(), home: const SizedBox()));

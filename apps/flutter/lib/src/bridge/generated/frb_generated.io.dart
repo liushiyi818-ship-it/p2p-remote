@@ -1192,6 +1192,20 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
       wireObj.kind.Frame.rgba = pre_rgba;
       return;
     }
+    if (apiObj is SessionEvent_FramePatch) {
+      var pre_x = cst_encode_u_32(apiObj.x);
+      var pre_y = cst_encode_u_32(apiObj.y);
+      var pre_width = cst_encode_u_32(apiObj.width);
+      var pre_height = cst_encode_u_32(apiObj.height);
+      var pre_rgba = cst_encode_list_prim_u_8_strict(apiObj.rgba);
+      wireObj.tag = 10;
+      wireObj.kind.FramePatch.x = pre_x;
+      wireObj.kind.FramePatch.y = pre_y;
+      wireObj.kind.FramePatch.width = pre_width;
+      wireObj.kind.FramePatch.height = pre_height;
+      wireObj.kind.FramePatch.rgba = pre_rgba;
+      return;
+    }
   }
 
   @protected
@@ -3456,6 +3470,22 @@ final class wire_cst_SessionEvent_Frame extends ffi.Struct {
   external ffi.Pointer<wire_cst_list_prim_u_8_strict> rgba;
 }
 
+final class wire_cst_SessionEvent_FramePatch extends ffi.Struct {
+  @ffi.Uint32()
+  external int x;
+
+  @ffi.Uint32()
+  external int y;
+
+  @ffi.Uint32()
+  external int width;
+
+  @ffi.Uint32()
+  external int height;
+
+  external ffi.Pointer<wire_cst_list_prim_u_8_strict> rgba;
+}
+
 final class SessionEventKind extends ffi.Union {
   external wire_cst_SessionEvent_Connected Connected;
 
@@ -3470,6 +3500,8 @@ final class SessionEventKind extends ffi.Union {
   external wire_cst_SessionEvent_AudioVolume AudioVolume;
 
   external wire_cst_SessionEvent_Frame Frame;
+
+  external wire_cst_SessionEvent_FramePatch FramePatch;
 }
 
 final class wire_cst_session_event extends ffi.Struct {

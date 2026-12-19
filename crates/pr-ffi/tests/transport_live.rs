@@ -309,7 +309,7 @@ fn vnc_session_manager_connects_forwards_input_and_clipboard() {
         }
     );
 
-    let (_, snapshot) = wait_until(&mgr, id, Duration::from_secs(5), |_, snap| {
+    let (resize_events, snapshot) = wait_until(&mgr, id, Duration::from_secs(5), |_, snap| {
         (snap.width, snap.height) == (640, 480)
     });
     assert_eq!((snapshot.width, snapshot.height), (640, 480));
@@ -330,31 +330,55 @@ fn vnc_session_manager_connects_forwards_input_and_clipboard() {
         }
     );
 
-    let (events, _) = wait_until(&mgr, id, Duration::from_secs(5), |events, _| {
-        events.iter().any(|event| {
-            matches!(
-                event,
-                SessionEvent::Frame { width: 640, height: 480, rgba }
-                    if rgba.len() == 640 * 480 * 4
-                        && rgba[..4] == [255, 0, 0, 255]
-            )
+    let (frame_events, _) = wait_until(&mgr, id, Duration::from_secs(5), |events, _| {
+        events.iter().any(|event| match event {
+            SessionEvent::Frame {
+                width: 640,
+                height: 480,
+                rgba,
+            } => rgba.len() == 640 * 480 * 4 && rgba[..4] == [255, 0, 0, 255],
+            SessionEvent::FramePatch {
+                x: 0,
+                y: 0,
+                width: 1,
+                height: 1,
+                rgba,
+            } => rgba.as_slice() == [255, 0, 0, 255],
+            _ => false,
         })
     });
-    let frame = events
+    let mut frame_events = frame_events;
+    frame_events.extend(resize_events);
+    let frame = frame_events
         .iter()
         .rev()
         .find_map(|event| match event {
             SessionEvent::Frame {
-                width,
-                height,
+                width: 640,
+                height: 480,
                 rgba,
-            } => Some((*width, *height, rgba)),
+            } => Some(rgba),
             _ => None,
         })
-        .expect("framebuffer frame event");
-    assert_eq!((frame.0, frame.1), (640, 480));
-    assert_eq!(frame.2[..4], [255, 0, 0, 255]);
-    assert_eq!(frame.2.len(), 640 * 480 * 4);
+        .expect("full framebuffer frame event");
+    assert_eq!(frame.len(), 640 * 480 * 4);
+    let red_full = frame[..4] == [255, 0, 0, 255];
+    let red_patch = frame_events.iter().any(|event| {
+        matches!(
+            event,
+            SessionEvent::FramePatch {
+                x: 0,
+                y: 0,
+                width: 1,
+                height: 1,
+                rgba,
+            } if rgba.as_slice() == [255, 0, 0, 255]
+        )
+    });
+    assert!(
+        red_full || red_patch,
+        "expected red pixel update, events={frame_events:?}"
+    );
 
     assert!(mgr.send_clipboard_text(id, "from phone".into()).is_ok());
     assert_eq!(

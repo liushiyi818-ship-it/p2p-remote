@@ -1738,6 +1738,19 @@ const _: fn() = || {
             let _: u32 = height;
             let _: Vec<u8> = rgba;
         }
+        pr_core::SessionEvent::FramePatch {
+            x,
+            y,
+            width,
+            height,
+            rgba,
+        } => {
+            let _: u32 = x;
+            let _: u32 = y;
+            let _: u32 = width;
+            let _: u32 = height;
+            let _: Vec<u8> = rgba;
+        }
     }
 };
 
@@ -2539,6 +2552,20 @@ impl SseDecode for pr_core::SessionEvent {
                     rgba: var_rgba,
                 };
             }
+            10 => {
+                let mut var_x = <u32>::sse_decode(deserializer);
+                let mut var_y = <u32>::sse_decode(deserializer);
+                let mut var_width = <u32>::sse_decode(deserializer);
+                let mut var_height = <u32>::sse_decode(deserializer);
+                let mut var_rgba = <Vec<u8>>::sse_decode(deserializer);
+                return pr_core::SessionEvent::FramePatch {
+                    x: var_x,
+                    y: var_y,
+                    width: var_width,
+                    height: var_height,
+                    rgba: var_rgba,
+                };
+            }
             _ => {
                 unimplemented!("");
             }
@@ -3195,6 +3222,21 @@ impl flutter_rust_bridge::IntoDart for FrbWrapper<pr_core::SessionEvent> {
                 rgba,
             } => [
                 9.into_dart(),
+                width.into_into_dart().into_dart(),
+                height.into_into_dart().into_dart(),
+                rgba.into_into_dart().into_dart(),
+            ]
+            .into_dart(),
+            pr_core::SessionEvent::FramePatch {
+                x,
+                y,
+                width,
+                height,
+                rgba,
+            } => [
+                10.into_dart(),
+                x.into_into_dart().into_dart(),
+                y.into_into_dart().into_dart(),
                 width.into_into_dart().into_dart(),
                 height.into_into_dart().into_dart(),
                 rgba.into_into_dart().into_dart(),
@@ -3869,6 +3911,20 @@ impl SseEncode for pr_core::SessionEvent {
                 rgba,
             } => {
                 <i32>::sse_encode(9, serializer);
+                <u32>::sse_encode(width, serializer);
+                <u32>::sse_encode(height, serializer);
+                <Vec<u8>>::sse_encode(rgba, serializer);
+            }
+            pr_core::SessionEvent::FramePatch {
+                x,
+                y,
+                width,
+                height,
+                rgba,
+            } => {
+                <i32>::sse_encode(10, serializer);
+                <u32>::sse_encode(x, serializer);
+                <u32>::sse_encode(y, serializer);
                 <u32>::sse_encode(width, serializer);
                 <u32>::sse_encode(height, serializer);
                 <Vec<u8>>::sse_encode(rgba, serializer);
@@ -4614,6 +4670,16 @@ mod io {
                 9 => {
                     let ans = unsafe { self.kind.Frame };
                     pr_core::SessionEvent::Frame {
+                        width: ans.width.cst_decode(),
+                        height: ans.height.cst_decode(),
+                        rgba: ans.rgba.cst_decode(),
+                    }
+                }
+                10 => {
+                    let ans = unsafe { self.kind.FramePatch };
+                    pr_core::SessionEvent::FramePatch {
+                        x: ans.x.cst_decode(),
+                        y: ans.y.cst_decode(),
                         width: ans.width.cst_decode(),
                         height: ans.height.cst_decode(),
                         rgba: ans.rgba.cst_decode(),
@@ -5936,6 +6002,7 @@ mod io {
         AudioPcm: wire_cst_SessionEvent_AudioPcm,
         AudioVolume: wire_cst_SessionEvent_AudioVolume,
         Frame: wire_cst_SessionEvent_Frame,
+        FramePatch: wire_cst_SessionEvent_FramePatch,
         nil__: (),
     }
     #[repr(C)]
@@ -5977,6 +6044,15 @@ mod io {
     #[repr(C)]
     #[derive(Clone, Copy)]
     pub struct wire_cst_SessionEvent_Frame {
+        width: u32,
+        height: u32,
+        rgba: *mut wire_cst_list_prim_u_8_strict,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct wire_cst_SessionEvent_FramePatch {
+        x: u32,
+        y: u32,
         width: u32,
         height: u32,
         rgba: *mut wire_cst_list_prim_u_8_strict,
@@ -6461,6 +6537,13 @@ mod web {
                     width: self_.get(1).cst_decode(),
                     height: self_.get(2).cst_decode(),
                     rgba: self_.get(3).cst_decode(),
+                },
+                10 => pr_core::SessionEvent::FramePatch {
+                    x: self_.get(1).cst_decode(),
+                    y: self_.get(2).cst_decode(),
+                    width: self_.get(3).cst_decode(),
+                    height: self_.get(4).cst_decode(),
+                    rgba: self_.get(5).cst_decode(),
                 },
                 _ => unreachable!(),
             }

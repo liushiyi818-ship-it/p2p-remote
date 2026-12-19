@@ -56,22 +56,87 @@ pub(crate) fn push_event(inner: &Arc<Mutex<ManagerState>>, id: u64, event: Sessi
     update_record(inner, id, |rec| rec.events.push(event));
 }
 
-/// 队列中只保留最新一帧，避免解码/UI 消费较慢时帧缓冲事件无限堆积。
-fn push_frame(inner: &Arc<Mutex<ManagerState>>, id: u64, width: u16, height: u16, rgba: Vec<u8>) {
-    if width == 0 || height == 0 {
-        return;
+/// 待发送帧事件上限：超过后改为全帧并清理旧增量，避免 UI 消费慢时队列无限增长。
+const MAX_PENDING_FRAME_EVENTS: usize = 16;
+
+/// 帧缓冲增量发送器：首帧或尺寸变化发送全帧，其余仅发送变化矩形。
+#[flutter_rust_bridge::frb(ignore)]
+#[derive(Debug, Default)]
+struct FrameEmitter {
+    previous: Option<FrameState>,
+}
+
+#[flutter_rust_bridge::frb(ignore)]
+#[derive(Debug)]
+struct FrameState {
+    width: u16,
+    height: u16,
+    rgba: Vec<u8>,
+}
+
+impl FrameEmitter {
+    fn emit(
+        &mut self,
+        inner: &Arc<Mutex<ManagerState>>,
+        id: u64,
+        width: u16,
+        height: u16,
+        rgba: &[u8],
+    ) {
+        let expected = usize::from(width)
+            .checked_mul(usize::from(height))
+            .and_then(|pixels| pixels.checked_mul(4));
+        if width == 0 || height == 0 || expected != Some(rgba.len()) {
+            return;
+        }
+        let same_dimensions = self
+            .previous
+            .as_ref()
+            .is_some_and(|prev| prev.width == width && prev.height == height);
+        if !same_dimensions {
+            push_full_frame(inner, id, width, height, rgba);
+            self.previous = Some(FrameState {
+                width,
+                height,
+                rgba: rgba.to_vec(),
+            });
+            return;
+        }
+        let previous = self.previous.as_ref().expect("dimensions checked");
+        let Some(rect) = diff_patch_rect(&previous.rgba, rgba, width, height) else {
+            return;
+        };
+        let patch = extract_patch(rgba, width, rect);
+        let used_full = queue_patch_or_full(inner, id, width, height, rgba, rect, patch.clone());
+        if used_full {
+            self.previous = Some(FrameState {
+                width,
+                height,
+                rgba: rgba.to_vec(),
+            });
+        } else if let Some(state) = self.previous.as_mut() {
+            apply_patch(&mut state.rgba, width, rect, &patch);
+        }
     }
-    let expected = (width as usize)
-        .checked_mul(height as usize)
-        .and_then(|pixels| pixels.checked_mul(4));
-    if expected != Some(rgba.len()) {
-        return;
-    }
+}
+
+fn push_full_frame(
+    inner: &Arc<Mutex<ManagerState>>,
+    id: u64,
+    width: u16,
+    height: u16,
+    rgba: &[u8],
+) {
     let width = u32::from(width);
     let height = u32::from(height);
+    let rgba = rgba.to_vec();
     update_record(inner, id, |rec| {
-        rec.events
-            .retain(|event| !matches!(event, SessionEvent::Frame { .. }));
+        rec.events.retain(|event| {
+            !matches!(
+                event,
+                SessionEvent::Frame { .. } | SessionEvent::FramePatch { .. }
+            )
+        });
         rec.events.push(SessionEvent::Frame {
             width,
             height,
@@ -80,16 +145,124 @@ fn push_frame(inner: &Arc<Mutex<ManagerState>>, id: u64, width: u16, height: u16
     });
 }
 
-fn capture_frame(buffer: Option<&[u8]>, dimensions: Option<(u16, u16)>) -> Option<Vec<u8>> {
-    let (width, height) = dimensions?;
-    let bytes = buffer?;
-    let expected = (usize::from(width))
-        .checked_mul(usize::from(height))
-        .and_then(|pixels| pixels.checked_mul(4))?;
-    if width == 0 || height == 0 || bytes.len() != expected {
+fn queue_patch_or_full(
+    inner: &Arc<Mutex<ManagerState>>,
+    id: u64,
+    width: u16,
+    height: u16,
+    rgba: &[u8],
+    rect: (usize, usize, usize, usize),
+    patch: Vec<u8>,
+) -> bool {
+    let (x, y, patch_width, patch_height) = rect;
+    let mut used_full = false;
+    update_record(inner, id, |rec| {
+        let pending = rec
+            .events
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event,
+                    SessionEvent::Frame { .. } | SessionEvent::FramePatch { .. }
+                )
+            })
+            .count();
+        if pending >= MAX_PENDING_FRAME_EVENTS {
+            rec.events.retain(|event| {
+                !matches!(
+                    event,
+                    SessionEvent::Frame { .. } | SessionEvent::FramePatch { .. }
+                )
+            });
+            rec.events.push(SessionEvent::Frame {
+                width: u32::from(width),
+                height: u32::from(height),
+                rgba: rgba.to_vec(),
+            });
+            used_full = true;
+        } else {
+            rec.events.push(SessionEvent::FramePatch {
+                x: x as u32,
+                y: y as u32,
+                width: patch_width as u32,
+                height: patch_height as u32,
+                rgba: patch,
+            });
+        }
+    });
+    used_full
+}
+
+fn diff_patch_rect(
+    previous: &[u8],
+    current: &[u8],
+    width: u16,
+    height: u16,
+) -> Option<(usize, usize, usize, usize)> {
+    let width = usize::from(width);
+    let height = usize::from(height);
+    let row_bytes = width.checked_mul(4)?;
+    if previous.len() != row_bytes * height || current.len() != row_bytes * height {
         return None;
     }
-    Some(bytes.to_vec())
+    let mut min_x = width;
+    let mut max_x = 0;
+    let mut min_y = height;
+    let mut max_y = 0;
+    for y in 0..height {
+        let start = y * row_bytes;
+        let prev_row = &previous[start..start + row_bytes];
+        let cur_row = &current[start..start + row_bytes];
+        if prev_row == cur_row {
+            continue;
+        }
+        let mut first_x = 0;
+        while first_x < width
+            && prev_row[first_x * 4..first_x * 4 + 4] == cur_row[first_x * 4..first_x * 4 + 4]
+        {
+            first_x += 1;
+        }
+        let mut last_x = width;
+        while last_x > first_x
+            && prev_row[(last_x - 1) * 4..last_x * 4] == cur_row[(last_x - 1) * 4..last_x * 4]
+        {
+            last_x -= 1;
+        }
+        min_x = min_x.min(first_x);
+        max_x = max_x.max(last_x);
+        min_y = min_y.min(y);
+        max_y = max_y.max(y + 1);
+    }
+    if min_x >= max_x || min_y >= max_y {
+        None
+    } else {
+        Some((min_x, min_y, max_x - min_x, max_y - min_y))
+    }
+}
+
+fn extract_patch(current: &[u8], width: u16, rect: (usize, usize, usize, usize)) -> Vec<u8> {
+    let width = usize::from(width);
+    let (x, y, patch_width, patch_height) = rect;
+    let row_bytes = width * 4;
+    let patch_row_bytes = patch_width * 4;
+    let mut patch = Vec::with_capacity(patch_row_bytes * patch_height);
+    for row in y..y + patch_height {
+        let start = row * row_bytes + x * 4;
+        patch.extend_from_slice(&current[start..start + patch_row_bytes]);
+    }
+    patch
+}
+
+fn apply_patch(previous: &mut [u8], width: u16, rect: (usize, usize, usize, usize), patch: &[u8]) {
+    let width = usize::from(width);
+    let (x, y, patch_width, patch_height) = rect;
+    let row_bytes = width * 4;
+    let patch_row_bytes = patch_width * 4;
+    for row in 0..patch_height {
+        let dst = (y + row) * row_bytes + x * 4;
+        let src = row * patch_row_bytes;
+        previous[dst..dst + patch_row_bytes].copy_from_slice(&patch[src..src + patch_row_bytes]);
+    }
 }
 
 fn update_record(
@@ -307,6 +480,7 @@ async fn run_rdp(
     }
 
     let mut frame_dirty = false;
+    let mut frame_emitter = FrameEmitter::default();
     let mut frame_tick = tokio::time::interval(FRAME_INTERVAL);
     frame_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     frame_tick.tick().await;
@@ -382,11 +556,10 @@ async fn run_rdp(
             }
             _ = frame_tick.tick() => {
                 if frame_dirty {
-                    let dimensions = session.framebuffer_dimensions();
                     if let (Some((width, height)), Some(rgba)) =
-                        (dimensions, capture_frame(session.framebuffer(), dimensions))
+                        (session.framebuffer_dimensions(), session.framebuffer())
                     {
-                        push_frame(&inner, id, width, height, rgba);
+                        frame_emitter.emit(&inner, id, width, height, rgba);
                     }
                     frame_dirty = false;
                 }
@@ -418,15 +591,7 @@ type ProbedRsaHostKey = (Vec<u8>, String);
 
 enum VncDriverEvent {
     Clipboard(String),
-    Resized {
-        width: u16,
-        height: u16,
-    },
-    Frame {
-        width: u16,
-        height: u16,
-        rgba: Vec<u8>,
-    },
+    Resized { width: u16, height: u16 },
     Closed(Option<String>),
 }
 
@@ -635,9 +800,11 @@ async fn run_vnc(
     });
 
     let reader_events = event_tx.clone();
+    let reader_inner = Arc::clone(&inner);
     let update_tx = write_tx.clone();
     let reader_task = tokio::task::spawn_local(async move {
         let mut frame_pending = false;
+        let mut frame_emitter = FrameEmitter::default();
         let mut last_frame_emit: Option<Instant> = None;
         loop {
             if frame_pending {
@@ -647,23 +814,8 @@ async fn run_vnc(
                 if due {
                     if let Some(fb) = session.framebuffer() {
                         let (width, height) = (fb.width(), fb.height());
-                        let rgba = fb.as_bytes();
-                        if width > 0
-                            && height > 0
-                            && rgba.len() == usize::from(width) * usize::from(height) * 4
-                        {
-                            let sent = reader_events
-                                .send(VncDriverEvent::Frame {
-                                    width,
-                                    height,
-                                    rgba: rgba.to_vec(),
-                                })
-                                .is_ok();
-                            if !sent {
-                                break;
-                            }
-                            last_frame_emit = Some(Instant::now());
-                        }
+                        frame_emitter.emit(&reader_inner, id, width, height, fb.as_bytes());
+                        last_frame_emit = Some(Instant::now());
                     }
                     frame_pending = false;
                 }
@@ -760,9 +912,6 @@ async fn run_vnc(
                     Some(VncDriverEvent::Resized { width, height }) => {
                         update_desktop_size(&inner, id, width, height);
                     }
-                    Some(VncDriverEvent::Frame { width, height, rgba }) => {
-                        push_frame(&inner, id, width, height, rgba);
-                    }
                     Some(VncDriverEvent::Closed(reason)) => {
                         mark_disconnected(
                             &inner,
@@ -811,5 +960,156 @@ mod hex {
             out.push_str(&format!("{byte:02x}"));
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ExternalTextureHandle, SessionRecord};
+    use pr_core::ProtocolKind;
+
+    fn test_state() -> (Arc<Mutex<ManagerState>>, u64) {
+        let inner = Arc::new(Mutex::new(ManagerState::default()));
+        let id = 1;
+        let rec = SessionRecord {
+            config: FfiConnectConfig {
+                host: "127.0.0.1".into(),
+                port: 5900,
+                username: None,
+                protocol: ProtocolKind::Vnc,
+                h264_only: true,
+                width: 4,
+                height: 2,
+                refresh_hz: 30,
+                tls_cert_sha256_pins: Vec::new(),
+            },
+            texture: ExternalTextureHandle::Unassigned,
+            connected: true,
+            events: Vec::new(),
+            last_input_count: 0,
+            control: None,
+        };
+        inner.lock().unwrap().sessions.insert(id, rec);
+        (inner, id)
+    }
+
+    fn drain(inner: &Arc<Mutex<ManagerState>>, id: u64) -> Vec<SessionEvent> {
+        let mut guard = inner.lock().unwrap();
+        std::mem::take(&mut guard.sessions.get_mut(&id).unwrap().events)
+    }
+
+    fn set_pixel(rgba: &mut [u8], width: u16, x: u16, y: u16, value: [u8; 4]) {
+        let idx = (usize::from(y) * usize::from(width) + usize::from(x)) * 4;
+        rgba[idx..idx + 4].copy_from_slice(&value);
+    }
+
+    #[test]
+    fn frame_emitter_sends_full_frame_then_minimal_patches() {
+        let (inner, id) = test_state();
+        let mut emitter = FrameEmitter::default();
+        let mut frame = vec![0u8; 4 * 2 * 4];
+        set_pixel(&mut frame, 4, 0, 0, [1, 2, 3, 4]);
+
+        emitter.emit(&inner, id, 4, 2, &frame);
+        assert_eq!(
+            drain(&inner, id),
+            vec![SessionEvent::Frame {
+                width: 4,
+                height: 2,
+                rgba: frame.clone(),
+            }]
+        );
+
+        emitter.emit(&inner, id, 4, 2, &frame);
+        assert!(drain(&inner, id).is_empty());
+
+        set_pixel(&mut frame, 4, 2, 1, [9, 8, 7, 6]);
+        emitter.emit(&inner, id, 4, 2, &frame);
+        assert_eq!(
+            drain(&inner, id),
+            vec![SessionEvent::FramePatch {
+                x: 2,
+                y: 1,
+                width: 1,
+                height: 1,
+                rgba: vec![9, 8, 7, 6],
+            }]
+        );
+
+        set_pixel(&mut frame, 4, 1, 0, [5, 5, 5, 5]);
+        set_pixel(&mut frame, 4, 3, 1, [6, 6, 6, 6]);
+        emitter.emit(&inner, id, 4, 2, &frame);
+        let events = drain(&inner, id);
+        let [SessionEvent::FramePatch {
+            x,
+            y,
+            width,
+            height,
+            rgba,
+        }] = events.as_slice()
+        else {
+            panic!("expected single patch, got {events:?}");
+        };
+        assert_eq!((*x, *y, *width, *height), (1, 0, 3, 2));
+        let mut expected = vec![0u8; 3 * 2 * 4];
+        expected[0..4].copy_from_slice(&[5, 5, 5, 5]);
+        expected[16..20].copy_from_slice(&[9, 8, 7, 6]);
+        expected[20..24].copy_from_slice(&[6, 6, 6, 6]);
+        assert_eq!(rgba, &expected);
+
+        let resized = vec![0u8; 2 * 2 * 4];
+        emitter.emit(&inner, id, 2, 2, &resized);
+        assert_eq!(
+            drain(&inner, id),
+            vec![SessionEvent::Frame {
+                width: 2,
+                height: 2,
+                rgba: resized,
+            }]
+        );
+    }
+
+    #[test]
+    fn frame_emitter_switches_to_full_frame_when_backlog_is_large() {
+        let (inner, id) = test_state();
+        let mut emitter = FrameEmitter::default();
+        let mut frame = vec![0u8; 4 * 2 * 4];
+        emitter.emit(&inner, id, 4, 2, &frame);
+        assert_eq!(drain(&inner, id).len(), 1);
+
+        for step in 0..MAX_PENDING_FRAME_EVENTS {
+            set_pixel(&mut frame, 4, 0, 0, [step as u8 + 1, 0, 0, 255]);
+            emitter.emit(&inner, id, 4, 2, &frame);
+        }
+        let pending = inner
+            .lock()
+            .unwrap()
+            .sessions
+            .get(&id)
+            .unwrap()
+            .events
+            .len();
+        assert_eq!(pending, MAX_PENDING_FRAME_EVENTS);
+        assert!(inner
+            .lock()
+            .unwrap()
+            .sessions
+            .get(&id)
+            .unwrap()
+            .events
+            .iter()
+            .all(|event| matches!(event, SessionEvent::FramePatch { .. })));
+
+        set_pixel(&mut frame, 4, 0, 0, [250, 0, 0, 255]);
+        emitter.emit(&inner, id, 4, 2, &frame);
+        assert_eq!(
+            drain(&inner, id),
+            vec![SessionEvent::Frame {
+                width: 4,
+                height: 2,
+                rgba: frame,
+            }]
+        );
     }
 }

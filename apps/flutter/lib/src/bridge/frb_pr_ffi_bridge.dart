@@ -267,6 +267,20 @@ class FrbPrFfiBridge implements PrFfiBridge {
         frb_core.SessionEvent_AudioClose() => const SessionAudioClose(),
         frb_core.SessionEvent_Frame(:final width, :final height, :final rgba) =>
           SessionFrame(width: width, height: height, rgba: rgba),
+        frb_core.SessionEvent_FramePatch(
+          :final x,
+          :final y,
+          :final width,
+          :final height,
+          :final rgba
+        ) =>
+          SessionFramePatch(
+            x: x,
+            y: y,
+            width: width,
+            height: height,
+            rgba: rgba,
+          ),
       };
 
   @override

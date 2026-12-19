@@ -613,6 +613,7 @@ extension SessionEventPatterns on SessionEvent {
     TResult Function(SessionEvent_AudioVolume value)? audioVolume,
     TResult Function(SessionEvent_AudioClose value)? audioClose,
     TResult Function(SessionEvent_Frame value)? frame,
+    TResult Function(SessionEvent_FramePatch value)? framePatch,
     required TResult orElse(),
   }) {
     final _that = this;
@@ -637,6 +638,8 @@ extension SessionEventPatterns on SessionEvent {
         return audioClose(_that);
       case SessionEvent_Frame() when frame != null:
         return frame(_that);
+      case SessionEvent_FramePatch() when framePatch != null:
+        return framePatch(_that);
       case _:
         return orElse();
     }
@@ -668,6 +671,7 @@ extension SessionEventPatterns on SessionEvent {
     required TResult Function(SessionEvent_AudioVolume value) audioVolume,
     required TResult Function(SessionEvent_AudioClose value) audioClose,
     required TResult Function(SessionEvent_Frame value) frame,
+    required TResult Function(SessionEvent_FramePatch value) framePatch,
   }) {
     final _that = this;
     switch (_that) {
@@ -691,6 +695,8 @@ extension SessionEventPatterns on SessionEvent {
         return audioClose(_that);
       case SessionEvent_Frame():
         return frame(_that);
+      case SessionEvent_FramePatch():
+        return framePatch(_that);
     }
   }
 
@@ -718,6 +724,7 @@ extension SessionEventPatterns on SessionEvent {
     TResult? Function(SessionEvent_AudioVolume value)? audioVolume,
     TResult? Function(SessionEvent_AudioClose value)? audioClose,
     TResult? Function(SessionEvent_Frame value)? frame,
+    TResult? Function(SessionEvent_FramePatch value)? framePatch,
   }) {
     final _that = this;
     switch (_that) {
@@ -741,6 +748,8 @@ extension SessionEventPatterns on SessionEvent {
         return audioClose(_that);
       case SessionEvent_Frame() when frame != null:
         return frame(_that);
+      case SessionEvent_FramePatch() when framePatch != null:
+        return framePatch(_that);
       case _:
         return null;
     }
@@ -773,6 +782,8 @@ extension SessionEventPatterns on SessionEvent {
     TResult Function(int left, int right)? audioVolume,
     TResult Function()? audioClose,
     TResult Function(int width, int height, Uint8List rgba)? frame,
+    TResult Function(int x, int y, int width, int height, Uint8List rgba)?
+        framePatch,
     required TResult orElse(),
   }) {
     final _that = this;
@@ -798,6 +809,9 @@ extension SessionEventPatterns on SessionEvent {
         return audioClose();
       case SessionEvent_Frame() when frame != null:
         return frame(_that.width, _that.height, _that.rgba);
+      case SessionEvent_FramePatch() when framePatch != null:
+        return framePatch(
+            _that.x, _that.y, _that.width, _that.height, _that.rgba);
       case _:
         return orElse();
     }
@@ -832,6 +846,9 @@ extension SessionEventPatterns on SessionEvent {
     required TResult Function(int left, int right) audioVolume,
     required TResult Function() audioClose,
     required TResult Function(int width, int height, Uint8List rgba) frame,
+    required TResult Function(
+            int x, int y, int width, int height, Uint8List rgba)
+        framePatch,
   }) {
     final _that = this;
     switch (_that) {
@@ -856,6 +873,9 @@ extension SessionEventPatterns on SessionEvent {
         return audioClose();
       case SessionEvent_Frame():
         return frame(_that.width, _that.height, _that.rgba);
+      case SessionEvent_FramePatch():
+        return framePatch(
+            _that.x, _that.y, _that.width, _that.height, _that.rgba);
     }
   }
 
@@ -886,6 +906,8 @@ extension SessionEventPatterns on SessionEvent {
     TResult? Function(int left, int right)? audioVolume,
     TResult? Function()? audioClose,
     TResult? Function(int width, int height, Uint8List rgba)? frame,
+    TResult? Function(int x, int y, int width, int height, Uint8List rgba)?
+        framePatch,
   }) {
     final _that = this;
     switch (_that) {
@@ -910,6 +932,9 @@ extension SessionEventPatterns on SessionEvent {
         return audioClose();
       case SessionEvent_Frame() when frame != null:
         return frame(_that.width, _that.height, _that.rgba);
+      case SessionEvent_FramePatch() when framePatch != null:
+        return framePatch(
+            _that.x, _that.y, _that.width, _that.height, _that.rgba);
       case _:
         return null;
     }
@@ -1506,6 +1531,108 @@ class _$SessionEvent_FrameCopyWithImpl<$Res>
     Object? rgba = null,
   }) {
     return _then(SessionEvent_Frame(
+      width: null == width
+          ? _self.width
+          : width // ignore: cast_nullable_to_non_nullable
+              as int,
+      height: null == height
+          ? _self.height
+          : height // ignore: cast_nullable_to_non_nullable
+              as int,
+      rgba: null == rgba
+          ? _self.rgba
+          : rgba // ignore: cast_nullable_to_non_nullable
+              as Uint8List,
+    ));
+  }
+}
+
+/// @nodoc
+
+class SessionEvent_FramePatch extends SessionEvent {
+  const SessionEvent_FramePatch(
+      {required this.x,
+      required this.y,
+      required this.width,
+      required this.height,
+      required this.rgba})
+      : super._();
+
+  final int x;
+  final int y;
+  final int width;
+  final int height;
+  final Uint8List rgba;
+
+  /// Create a copy of SessionEvent
+  /// with the given fields replaced by the non-null parameter values.
+  @JsonKey(includeFromJson: false, includeToJson: false)
+  @pragma('vm:prefer-inline')
+  $SessionEvent_FramePatchCopyWith<SessionEvent_FramePatch> get copyWith =>
+      _$SessionEvent_FramePatchCopyWithImpl<SessionEvent_FramePatch>(
+          this, _$identity);
+
+  @override
+  bool operator ==(Object other) {
+    return identical(this, other) ||
+        (other.runtimeType == runtimeType &&
+            other is SessionEvent_FramePatch &&
+            (identical(other.x, x) || other.x == x) &&
+            (identical(other.y, y) || other.y == y) &&
+            (identical(other.width, width) || other.width == width) &&
+            (identical(other.height, height) || other.height == height) &&
+            const DeepCollectionEquality().equals(other.rgba, rgba));
+  }
+
+  @override
+  int get hashCode {
+    return Object.hash(runtimeType, x, y, width, height,
+        const DeepCollectionEquality().hash(rgba));
+  }
+
+  @override
+  String toString() {
+    return 'SessionEvent.framePatch(x: $x, y: $y, width: $width, height: $height, rgba: $rgba)';
+  }
+}
+
+/// @nodoc
+abstract mixin class $SessionEvent_FramePatchCopyWith<$Res>
+    implements $SessionEventCopyWith<$Res> {
+  factory $SessionEvent_FramePatchCopyWith(SessionEvent_FramePatch value,
+          $Res Function(SessionEvent_FramePatch) _then) =
+      _$SessionEvent_FramePatchCopyWithImpl;
+  @useResult
+  $Res call({int x, int y, int width, int height, Uint8List rgba});
+}
+
+/// @nodoc
+class _$SessionEvent_FramePatchCopyWithImpl<$Res>
+    implements $SessionEvent_FramePatchCopyWith<$Res> {
+  _$SessionEvent_FramePatchCopyWithImpl(this._self, this._then);
+
+  final SessionEvent_FramePatch _self;
+  final $Res Function(SessionEvent_FramePatch) _then;
+
+  /// Create a copy of SessionEvent
+  /// with the given fields replaced by the non-null parameter values.
+  @pragma('vm:prefer-inline')
+  $Res call({
+    Object? x = null,
+    Object? y = null,
+    Object? width = null,
+    Object? height = null,
+    Object? rgba = null,
+  }) {
+    return _then(SessionEvent_FramePatch(
+      x: null == x
+          ? _self.x
+          : x // ignore: cast_nullable_to_non_nullable
+              as int,
+      y: null == y
+          ? _self.y
+          : y // ignore: cast_nullable_to_non_nullable
+              as int,
       width: null == width
           ? _self.width
           : width // ignore: cast_nullable_to_non_nullable

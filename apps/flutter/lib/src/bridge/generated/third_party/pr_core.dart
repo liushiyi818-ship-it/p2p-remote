@@ -92,6 +92,15 @@ sealed class SessionEvent with _$SessionEvent {
     required int height,
     required Uint8List rgba,
   }) = SessionEvent_Frame;
+
+  /// 相对当前帧缓冲的增量区域（RGBA8，按行紧密排列），坐标单位为像素。
+  const factory SessionEvent.framePatch({
+    required int x,
+    required int y,
+    required int width,
+    required int height,
+    required Uint8List rgba,
+  }) = SessionEvent_FramePatch;
 }
 
 /// 目标平台支持的视频编码格式（Android/AMD 优先 H.264 4:2:0）。

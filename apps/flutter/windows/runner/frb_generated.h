@@ -216,6 +216,14 @@ typedef struct wire_cst_SessionEvent_Frame {
   struct wire_cst_list_prim_u_8_strict *rgba;
 } wire_cst_SessionEvent_Frame;
 
+typedef struct wire_cst_SessionEvent_FramePatch {
+  uint32_t x;
+  uint32_t y;
+  uint32_t width;
+  uint32_t height;
+  struct wire_cst_list_prim_u_8_strict *rgba;
+} wire_cst_SessionEvent_FramePatch;
+
 typedef union SessionEventKind {
   struct wire_cst_SessionEvent_Connected Connected;
   struct wire_cst_SessionEvent_Disconnected Disconnected;
@@ -224,6 +232,7 @@ typedef union SessionEventKind {
   struct wire_cst_SessionEvent_AudioPcm AudioPcm;
   struct wire_cst_SessionEvent_AudioVolume AudioVolume;
   struct wire_cst_SessionEvent_Frame Frame;
+  struct wire_cst_SessionEvent_FramePatch FramePatch;
 } SessionEventKind;
 
 typedef struct wire_cst_session_event {

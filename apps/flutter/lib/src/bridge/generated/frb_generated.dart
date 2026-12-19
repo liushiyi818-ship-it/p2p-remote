@@ -2310,6 +2310,14 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           height: dco_decode_u_32(raw[2]),
           rgba: dco_decode_list_prim_u_8_strict(raw[3]),
         );
+      case 10:
+        return SessionEvent_FramePatch(
+          x: dco_decode_u_32(raw[1]),
+          y: dco_decode_u_32(raw[2]),
+          width: dco_decode_u_32(raw[3]),
+          height: dco_decode_u_32(raw[4]),
+          rgba: dco_decode_list_prim_u_8_strict(raw[5]),
+        );
       default:
         throw Exception("unreachable");
     }
@@ -3127,6 +3135,18 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         var var_rgba = sse_decode_list_prim_u_8_strict(deserializer);
         return SessionEvent_Frame(
             width: var_width, height: var_height, rgba: var_rgba);
+      case 10:
+        var var_x = sse_decode_u_32(deserializer);
+        var var_y = sse_decode_u_32(deserializer);
+        var var_width = sse_decode_u_32(deserializer);
+        var var_height = sse_decode_u_32(deserializer);
+        var var_rgba = sse_decode_list_prim_u_8_strict(deserializer);
+        return SessionEvent_FramePatch(
+            x: var_x,
+            y: var_y,
+            width: var_width,
+            height: var_height,
+            rgba: var_rgba);
       default:
         throw UnimplementedError('');
     }
@@ -4122,6 +4142,19 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           rgba: final rgba
         ):
         sse_encode_i_32(9, serializer);
+        sse_encode_u_32(width, serializer);
+        sse_encode_u_32(height, serializer);
+        sse_encode_list_prim_u_8_strict(rgba, serializer);
+      case SessionEvent_FramePatch(
+          x: final x,
+          y: final y,
+          width: final width,
+          height: final height,
+          rgba: final rgba
+        ):
+        sse_encode_i_32(10, serializer);
+        sse_encode_u_32(x, serializer);
+        sse_encode_u_32(y, serializer);
         sse_encode_u_32(width, serializer);
         sse_encode_u_32(height, serializer);
         sse_encode_list_prim_u_8_strict(rgba, serializer);

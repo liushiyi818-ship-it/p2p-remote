@@ -132,6 +132,50 @@ final class SessionFrame extends SessionEvent {
   final Uint8List rgba;
 }
 
+/// 相对当前帧缓冲的增量区域（RGBA8，每像素 4 字节 `R, G, B, A`，按行紧密排列）。
+final class SessionFramePatch extends SessionEvent {
+  const SessionFramePatch({
+    required this.x,
+    required this.y,
+    required this.width,
+    required this.height,
+    required this.rgba,
+  });
+
+  final int x;
+  final int y;
+  final int width;
+  final int height;
+  final Uint8List rgba;
+}
+
+/// 将增量区域 [patch] 合并进 `bufferWidth x bufferHeight` 的 RGBA8 帧缓冲。
+/// 区域越界或数据长度不匹配时返回 `false` 且不修改 [buffer]。
+bool applyFramePatch(
+  Uint8List buffer,
+  int bufferWidth,
+  int bufferHeight,
+  SessionFramePatch patch,
+) {
+  if (bufferWidth <= 0 || bufferHeight <= 0) return false;
+  if (patch.x < 0 || patch.y < 0 || patch.width <= 0 || patch.height <= 0) {
+    return false;
+  }
+  if (patch.x + patch.width > bufferWidth ||
+      patch.y + patch.height > bufferHeight) {
+    return false;
+  }
+  if (buffer.length != bufferWidth * bufferHeight * 4) return false;
+  final rowBytes = patch.width * 4;
+  if (patch.rgba.length != rowBytes * patch.height) return false;
+  for (var row = 0; row < patch.height; row++) {
+    final dst = ((patch.y + row) * bufferWidth + patch.x) * 4;
+    final src = row * rowBytes;
+    buffer.setRange(dst, dst + rowBytes, patch.rgba, src);
+  }
+  return true;
+}
+
 /// 主机公钥 TOFU 校验结果，与 Rust `pr_ffi::FfiHostTrustResult` 对应。
 class HostTrustCheck {
   const HostTrustCheck({

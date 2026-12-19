@@ -15,7 +15,7 @@ import 'keysym.dart';
 /// - 轮询内核会话事件与快照（连接/认证/断开原因、远端桌面尺寸变化、主机证书 TOFU）
 /// - 音频事件（PCM/音量/关闭）经 `AudioPlayerHandle` 播放，页面销毁时释放播放器
 /// - 支持 `Texture(textureId: ...)` 零拷贝外部纹理渲染（Windows D3D11 / Android SurfaceTexture）
-/// - 无外部纹理时将 `SessionEvent::Frame` 的 RGBA8 远端帧经 `decodeImageFromPixels` 解码后用 `RawImage` 显示
+/// - 无外部纹理时将 `SessionEvent::Frame` / `SessionEvent::FramePatch` 的 RGBA8 远端帧合并后经 `decodeImageFromPixels` 解码并用 `RawImage` 显示
 /// - 触控板模式 / 直触模式切换与手势坐标转发
 /// - 硬件键盘按键（含修饰键/方向键/功能键）与滚轮转发、软键盘/输入法文本发送
 /// - 剪贴板同步：远端文本自动写入本机剪贴板，本地剪贴板一键发送到远端
@@ -55,7 +55,11 @@ class _SessionPageState extends State<SessionPage> {
   SessionHostCertificate? _pendingCertificate;
   bool _handlingCertificate = false;
   ui.Image? _frameImage;
-  SessionFrame? _pendingFrame;
+  Uint8List? _frameBuffer;
+  int _frameBufferWidth = 0;
+  int _frameBufferHeight = 0;
+  bool _frameDirty = false;
+  int _frameGeneration = 0;
   bool _decodingFrame = false;
   bool _trackpadMode = true;
   Offset _cursor = const Offset(960, 540);
@@ -113,8 +117,12 @@ class _SessionPageState extends State<SessionPage> {
       if (!mounted) return;
       final previousImage = _frameImage;
       _frameImage = null;
-      _pendingFrame = null;
-      previousImage?.dispose();
+      _frameBuffer = null;
+      _frameBufferWidth = 0;
+      _frameBufferHeight = 0;
+      _frameDirty = false;
+      _frameGeneration += 1;
+      _disposeImageAfterFrame(previousImage);
       _pressedPhysicalKeys.clear();
       _heldModifiers.clear();
       setState(() {
@@ -161,7 +169,7 @@ class _SessionPageState extends State<SessionPage> {
       var stopPolling = false;
       String? clipboard;
       SessionHostCertificate? hostCertificate;
-      SessionFrame? frame;
+      var frameDirty = false;
       final audioEvents = <SessionEvent>[];
       for (final event in events) {
         switch (event) {
@@ -216,8 +224,27 @@ class _SessionPageState extends State<SessionPage> {
             audioEvents.add(SessionAudioVolume(left: left, right: right));
           case SessionAudioClose():
             audioEvents.add(const SessionAudioClose());
-          case SessionFrame():
-            frame = event;
+          case SessionFrame(:final width, :final height, :final rgba):
+            if (width <= 0 ||
+                height <= 0 ||
+                rgba.length != width * height * 4) {
+              break;
+            }
+            _frameBuffer = rgba;
+            _frameBufferWidth = width;
+            _frameBufferHeight = height;
+            frameDirty = true;
+          case SessionFramePatch():
+            final buffer = _frameBuffer;
+            if (buffer != null &&
+                applyFramePatch(
+                  buffer,
+                  _frameBufferWidth,
+                  _frameBufferHeight,
+                  event,
+                )) {
+              frameDirty = true;
+            }
         }
       }
       if (hostCertificate != null) {
@@ -259,8 +286,8 @@ class _SessionPageState extends State<SessionPage> {
       if (clipboard != null) {
         unawaited(_handleRemoteClipboard(clipboard));
       }
-      if (frame != null) {
-        _scheduleFrameDecode(frame);
+      if (frameDirty) {
+        _scheduleFrameDecode();
       }
       if (audioEvents.isNotEmpty) {
         await _applyAudioEvents(audioEvents);
@@ -273,8 +300,8 @@ class _SessionPageState extends State<SessionPage> {
     }
   }
 
-  void _scheduleFrameDecode(SessionFrame frame) {
-    _pendingFrame = frame;
+  void _scheduleFrameDecode() {
+    _frameDirty = true;
     if (_decodingFrame) return;
     _decodingFrame = true;
     unawaited(_drainPendingFrames());
@@ -283,37 +310,51 @@ class _SessionPageState extends State<SessionPage> {
   Future<void> _drainPendingFrames() async {
     try {
       while (mounted) {
-        final frame = _pendingFrame;
-        if (frame == null) return;
-        _pendingFrame = null;
-        final expected = frame.width * frame.height * 4;
-        if (frame.width <= 0 ||
-            frame.height <= 0 ||
-            frame.rgba.length != expected) {
+        if (!_frameDirty) return;
+        _frameDirty = false;
+        final width = _frameBufferWidth;
+        final height = _frameBufferHeight;
+        final buffer = _frameBuffer;
+        if (buffer == null ||
+            width <= 0 ||
+            height <= 0 ||
+            buffer.length != width * height * 4) {
           continue;
         }
-        final image = await _decodeFrame(frame);
+        final generation = _frameGeneration;
+        final image = await _decodeFrame(width, height, buffer);
         if (!mounted) {
           image.dispose();
           return;
+        }
+        if (generation != _frameGeneration) {
+          image.dispose();
+          continue;
         }
         final previous = _frameImage;
         setState(() {
           _frameImage = image;
         });
-        previous?.dispose();
+        _disposeImageAfterFrame(previous);
       }
     } finally {
       _decodingFrame = false;
     }
   }
 
-  Future<ui.Image> _decodeFrame(SessionFrame frame) {
+  void _disposeImageAfterFrame(ui.Image? image) {
+    if (image == null) return;
+    final binding = WidgetsBinding.instance;
+    binding.addPostFrameCallback((_) => image.dispose());
+    binding.scheduleFrame();
+  }
+
+  Future<ui.Image> _decodeFrame(int width, int height, Uint8List buffer) {
     final completer = Completer<ui.Image>();
     ui.decodeImageFromPixels(
-      frame.rgba,
-      frame.width,
-      frame.height,
+      Uint8List.fromList(buffer),
+      width,
+      height,
       ui.PixelFormat.rgba8888,
       completer.complete,
     );
@@ -605,7 +646,8 @@ class _SessionPageState extends State<SessionPage> {
     }
     _frameImage?.dispose();
     _frameImage = null;
-    _pendingFrame = null;
+    _frameBuffer = null;
+    _frameDirty = false;
     super.dispose();
   }
 

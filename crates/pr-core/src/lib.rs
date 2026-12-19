@@ -117,4 +117,12 @@ pub enum SessionEvent {
         height: u32,
         rgba: Vec<u8>,
     },
+    /// 相对当前帧缓冲的增量区域（RGBA8，按行紧密排列），坐标单位为像素。
+    FramePatch {
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+    },
 }
