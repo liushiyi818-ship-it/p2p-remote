@@ -563,8 +563,12 @@ pub unsafe extern "system" fn Java_com_example_p2p_1remote_1flutter_MainActivity
 /// 跨语言音频播放器：把 RDPSND 解码出的 PCM 按当前音量写入平台默认输出设备。
 pub struct FfiAudioPlayer {
     volume: Mutex<AudioVolume>,
+    pitch: Mutex<u32>,
     sink: Mutex<Option<Box<dyn AudioSink>>>,
 }
+
+/// RDPSND 原始音调（16.16 定点数 1.0）。
+const ORIGINAL_AUDIO_PITCH: u32 = 0x10000;
 
 impl FfiAudioPlayer {
     /// 打开当前平台默认音频输出设备（Windows WASAPI / Android AudioTrack）。
@@ -581,6 +585,7 @@ impl FfiAudioPlayer {
     fn from_boxed(sink: Box<dyn AudioSink>) -> Self {
         Self {
             volume: Mutex::new(AudioVolume::FULL),
+            pitch: Mutex::new(ORIGINAL_AUDIO_PITCH),
             sink: Mutex::new(Some(sink)),
         }
     }
@@ -591,6 +596,16 @@ impl FfiAudioPlayer {
 
     pub fn volume(&self) -> AudioVolume {
         *self.volume.lock().expect("audio volume poisoned")
+    }
+
+    /// 记录服务端请求的输出音调（16.16 定点数，0x10000 为原始音调）。
+    /// 当前平台音频输出后端不改变实际播放音调，仅保留最近一次设置值。
+    pub fn set_pitch(&self, pitch: u32) {
+        *self.pitch.lock().expect("audio pitch poisoned") = pitch;
+    }
+
+    pub fn pitch(&self) -> u32 {
+        *self.pitch.lock().expect("audio pitch poisoned")
     }
 
     /// 写入一帧 PCM（写入前按当前音量缩放）；`timestamp` 单位与 RDPSND 一致为微秒。
@@ -817,6 +832,9 @@ mod tests {
         let flushes = sink.flushes.clone();
         let player = FfiAudioPlayer::with_sink(sink);
         assert_eq!(player.volume(), AudioVolume::FULL);
+        assert_eq!(player.pitch(), 0x10000);
+        player.set_pitch(0x18000);
+        assert_eq!(player.pitch(), 0x18000);
 
         player
             .write_pcm(48_000, 2, 12_345, vec![10_000, -20_000, 32_767, -32_768])

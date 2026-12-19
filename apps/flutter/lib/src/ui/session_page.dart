@@ -222,6 +222,8 @@ class _SessionPageState extends State<SessionPage> {
             );
           case SessionAudioVolume(:final left, :final right):
             audioEvents.add(SessionAudioVolume(left: left, right: right));
+          case SessionAudioPitch(:final pitch):
+            audioEvents.add(SessionAudioPitch(pitch: pitch));
           case SessionAudioClose():
             audioEvents.add(const SessionAudioClose());
           case SessionFrame(:final width, :final height, :final rgba):
@@ -381,6 +383,8 @@ class _SessionPageState extends State<SessionPage> {
             );
           case SessionAudioVolume(:final left, :final right):
             await player.setVolume(AudioVolumeLevel(left: left, right: right));
+          case SessionAudioPitch(:final pitch):
+            await player.setPitch(pitch);
           case SessionAudioClose():
             await player.flush();
           default:

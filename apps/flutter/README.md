@@ -6,9 +6,9 @@ p2p-remote 的 Flutter 控制端客户端，仅面向 **Android 控制端** 交�
 
 - `lib/main.dart`：应用入口；启动时初始化 `FrbPrFfiBridge` 加载 `pr_ffi` 动态库，失败时展示加载错误页。
 - `lib/src/bridge/pr_ffi_api.dart`：`PrFfiBridge` 抽象契约与离线 `MockPrFfiBridge`（Widget 测试/无动态库联调）。
-- `lib/src/bridge/frb_pr_ffi_bridge.dart`：真实 FRB 桥接（`SessionManager` 会话创建可传内存态密码与 `tlsCertSha256Pins`、`drainSessionEvents` 事件映射含 `HostCertificate`/`AudioPcm`/`AudioVolume`/`AudioClose`、`InputEvent`、`DeviceStore` 设备库持久化、TOFU `KnownHostsStore` 校验/固定、P2P 隧道、`FfiAudioPlayer` 音频播放、`FfiError`）。
+- `lib/src/bridge/frb_pr_ffi_bridge.dart`：真实 FRB 桥接（`SessionManager` 会话创建可传内存态密码与 `tlsCertSha256Pins`、`drainSessionEvents` 事件映射含 `HostCertificate`/`AudioPcm`/`AudioVolume`/`AudioPitch`/`AudioClose`、`InputEvent`、`DeviceStore` 设备库持久化、TOFU `KnownHostsStore` 校验/固定、P2P 隧道、`FfiAudioPlayer` 音频播放、`FfiError`）。
 - `lib/src/bridge/generated/`：FRB 生成的 Dart 绑定与 freezed 模型。
-- `lib/src/ui/`：设备库（启动时从 `DeviceStore` 恢复，添加/扫描/删除后自动保存）、远程会话（连接前凭据/TLS 指纹对话框，仅驻留内存；轮询 `drainSessionEvents` 与 `listSnapshots` 显示连接状态、断开原因与桌面尺寸；收到 `HostCertificate` 时经 `verifyAndConfirmHostTrust` 弹窗确认后以确认指纹重连、拒绝则断开；收到 `AudioPcm`/`AudioVolume`/`AudioClose` 时依次写入 `AudioPlayerHandle`，销毁时关闭）、P2P 连接、SSH 终端占位、设置页与 TOFU 弹窗。
+- `lib/src/ui/`：设备库（启动时从 `DeviceStore` 恢复，添加/扫描/删除后自动保存）、远程会话（连接前凭据/TLS 指纹对话框，仅驻留内存；轮询 `drainSessionEvents` 与 `listSnapshots` 显示连接状态、断开原因与桌面尺寸；收到 `HostCertificate` 时经 `verifyAndConfirmHostTrust` 弹窗确认后以确认指纹重连、拒绝则断开；收到 `AudioPcm`/`AudioVolume`/`AudioPitch`/`AudioClose` 时依次写入 `AudioPlayerHandle`，销毁时关闭）、P2P 连接、SSH 终端占位、设置页与 TOFU 弹窗。
 - `test/`：Mock/Widget 单测与真实 Rust FFI 集成测试（动态库不存在时自动跳过）。
 - `windows/runner/CMakeLists.txt`：仅本机测试载体；Windows 构建时自动执行 `cargo build --release -p pr-ffi` 并复制 `pr_ffi.dll`，不用于交付 Windows 客户端。
 

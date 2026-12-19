@@ -995,12 +995,15 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
       return [7, cst_encode_u_16(raw.left), cst_encode_u_16(raw.right)]
           .jsify()!;
     }
+    if (raw is SessionEvent_AudioPitch) {
+      return [8, cst_encode_u_32(raw.pitch)].jsify()!;
+    }
     if (raw is SessionEvent_AudioClose) {
-      return [8].jsify()!;
+      return [9].jsify()!;
     }
     if (raw is SessionEvent_Frame) {
       return [
-        9,
+        10,
         cst_encode_u_32(raw.width),
         cst_encode_u_32(raw.height),
         cst_encode_list_prim_u_8_strict(raw.rgba)
@@ -1008,7 +1011,7 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
     }
     if (raw is SessionEvent_FramePatch) {
       return [
-        10,
+        11,
         cst_encode_u_32(raw.x),
         cst_encode_u_32(raw.y),
         cst_encode_u_32(raw.width),
@@ -1540,6 +1543,13 @@ class RustLibWire implements BaseWire {
   void wire__crate__FfiAudioPlayer_open(NativePortType port_) =>
       wasmModule.wire__crate__FfiAudioPlayer_open(port_);
 
+  void wire__crate__FfiAudioPlayer_pitch(NativePortType port_, int that) =>
+      wasmModule.wire__crate__FfiAudioPlayer_pitch(port_, that);
+
+  void wire__crate__FfiAudioPlayer_set_pitch(
+          NativePortType port_, int that, int pitch) =>
+      wasmModule.wire__crate__FfiAudioPlayer_set_pitch(port_, that, pitch);
+
   void wire__crate__FfiAudioPlayer_set_volume(
           NativePortType port_, int that, int left, int right) =>
       wasmModule.wire__crate__FfiAudioPlayer_set_volume(
@@ -1820,6 +1830,12 @@ extension type RustLibWasmModule._(JSObject _) implements JSObject {
       NativePortType port_, int that);
 
   external void wire__crate__FfiAudioPlayer_open(NativePortType port_);
+
+  external void wire__crate__FfiAudioPlayer_pitch(
+      NativePortType port_, int that);
+
+  external void wire__crate__FfiAudioPlayer_set_pitch(
+      NativePortType port_, int that, int pitch);
 
   external void wire__crate__FfiAudioPlayer_set_volume(
       NativePortType port_, int that, int left, int right);

@@ -590,6 +590,9 @@ async fn run_rdp(
                                         SessionEvent::AudioVolume { left, right },
                                     );
                                 }
+                                RdpSessionEvent::AudioPitch { pitch } => {
+                                    push_event(&inner, id, SessionEvent::AudioPitch { pitch });
+                                }
                                 RdpSessionEvent::AudioClose => {
                                     push_event(&inner, id, SessionEvent::AudioClose);
                                 }

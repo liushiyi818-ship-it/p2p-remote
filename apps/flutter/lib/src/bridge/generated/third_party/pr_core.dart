@@ -83,6 +83,11 @@ sealed class SessionEvent with _$SessionEvent {
     required int right,
   }) = SessionEvent_AudioVolume;
 
+  /// 服务端调整音频输出音调（16.16 定点数，0x10000 为原始音调）。
+  const factory SessionEvent.audioPitch({
+    required int pitch,
+  }) = SessionEvent_AudioPitch;
+
   /// 服务端关闭音频输出流。
   const factory SessionEvent.audioClose() = SessionEvent_AudioClose;
 

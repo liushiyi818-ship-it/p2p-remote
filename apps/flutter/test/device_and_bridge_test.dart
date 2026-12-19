@@ -115,6 +115,7 @@ void main() {
     final player = bridge.openedAudioPlayers.single;
     bridge.emitSessionEvent(
         1, const SessionAudioVolume(left: 1000, right: 2000));
+    bridge.emitSessionEvent(1, const SessionAudioPitch(pitch: 0x18000));
     bridge.emitSessionEvent(
       1,
       const SessionAudioPcm(
@@ -129,6 +130,7 @@ void main() {
     await tester.pump();
     expect(player.volumeSets.single.left, 1000);
     expect(player.volumeSets.single.right, 2000);
+    expect(player.pitchSets.single, 0x18000);
     expect(player.pcmWrites.single, [1, -2, 3, -4]);
     expect(player.flushCount, 1);
 
@@ -805,6 +807,7 @@ void main() {
     final initial = await player.volume();
     expect(initial.left, 65535);
     expect(initial.right, 65535);
+    expect(await player.pitch(), 0x10000);
 
     await player.setVolume(const AudioVolumeLevel(left: 32768, right: 0));
     final updated = await player.volume();
@@ -816,6 +819,12 @@ void main() {
       throwsRangeError,
     );
     expect((await player.volume()).left, 32768);
+
+    await player.setPitch(0x20000);
+    expect(await player.pitch(), 0x20000);
+    await expectLater(player.setPitch(-1), throwsRangeError);
+    await expectLater(player.setPitch(0x100000000), throwsRangeError);
+    expect(await player.pitch(), 0x20000);
 
     await player.writePcm(
       sampleRate: 48000,

@@ -90,6 +90,12 @@ abstract class FfiAudioPlayer implements RustOpaqueInterface {
   static Future<FfiAudioPlayer> open() =>
       RustLib.instance.api.crateFfiAudioPlayerOpen();
 
+  Future<int> pitch();
+
+  /// 记录服务端请求的输出音调（16.16 定点数，0x10000 为原始音调）。
+  /// 当前平台音频输出后端不改变实际播放音调，仅保留最近一次设置值。
+  Future<void> setPitch({required int pitch});
+
   Future<void> setVolume({required int left, required int right});
 
   Future<AudioVolume> volume();

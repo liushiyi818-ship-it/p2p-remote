@@ -45,7 +45,7 @@ flutter_rust_bridge::frb_generated_boilerplate!(
     default_rust_auto_opaque = RustAutoOpaqueNom,
 );
 pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_VERSION: &str = "2.13.0";
-pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = -420371667;
+pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = -2099443726;
 
 // Section: executor
 
@@ -476,6 +476,84 @@ fn wire__crate__FfiAudioPlayer_open_impl(port_: flutter_rust_bridge::for_generat
             move |context| {
                 transform_result_dco::<_, _, crate::ffi_error::FfiError>((move || {
                     let output_ok = crate::FfiAudioPlayer::open()?;
+                    std::result::Result::Ok(output_ok)
+                })())
+            }
+        },
+    )
+}
+fn wire__crate__FfiAudioPlayer_pitch_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    that: impl CstDecode<
+        RustOpaqueNom<flutter_rust_bridge::for_generated::RustAutoOpaqueInner<FfiAudioPlayer>>,
+    >,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::DcoCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "FfiAudioPlayer_pitch",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let api_that = that.cst_decode();
+            move |context| {
+                transform_result_dco::<_, _, ()>((move || {
+                    let mut api_that_guard = None;
+                    let decode_indices_ =
+                        flutter_rust_bridge::for_generated::lockable_compute_decode_order(vec![
+                            flutter_rust_bridge::for_generated::LockableOrderInfo::new(
+                                &api_that, 0, false,
+                            ),
+                        ]);
+                    for i in decode_indices_ {
+                        match i {
+                            0 => api_that_guard = Some(api_that.lockable_decode_sync_ref()),
+                            _ => unreachable!(),
+                        }
+                    }
+                    let api_that_guard = api_that_guard.unwrap();
+                    let output_ok = Ok::<_, ()>(crate::FfiAudioPlayer::pitch(&*api_that_guard))?;
+                    std::result::Result::Ok(output_ok)
+                })())
+            }
+        },
+    )
+}
+fn wire__crate__FfiAudioPlayer_set_pitch_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    that: impl CstDecode<
+        RustOpaqueNom<flutter_rust_bridge::for_generated::RustAutoOpaqueInner<FfiAudioPlayer>>,
+    >,
+    pitch: impl CstDecode<u32>,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::DcoCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "FfiAudioPlayer_set_pitch",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let api_that = that.cst_decode();
+            let api_pitch = pitch.cst_decode();
+            move |context| {
+                transform_result_dco::<_, _, ()>((move || {
+                    let mut api_that_guard = None;
+                    let decode_indices_ =
+                        flutter_rust_bridge::for_generated::lockable_compute_decode_order(vec![
+                            flutter_rust_bridge::for_generated::LockableOrderInfo::new(
+                                &api_that, 0, false,
+                            ),
+                        ]);
+                    for i in decode_indices_ {
+                        match i {
+                            0 => api_that_guard = Some(api_that.lockable_decode_sync_ref()),
+                            _ => unreachable!(),
+                        }
+                    }
+                    let api_that_guard = api_that_guard.unwrap();
+                    let output_ok = Ok::<_, ()>({
+                        crate::FfiAudioPlayer::set_pitch(&*api_that_guard, api_pitch);
+                    })?;
                     std::result::Result::Ok(output_ok)
                 })())
             }
@@ -1728,6 +1806,9 @@ const _: fn() = || {
             let _: u16 = left;
             let _: u16 = right;
         }
+        pr_core::SessionEvent::AudioPitch { pitch } => {
+            let _: u32 = pitch;
+        }
         pr_core::SessionEvent::AudioClose => {}
         pr_core::SessionEvent::Frame {
             width,
@@ -2540,9 +2621,13 @@ impl SseDecode for pr_core::SessionEvent {
                 };
             }
             8 => {
-                return pr_core::SessionEvent::AudioClose;
+                let mut var_pitch = <u32>::sse_decode(deserializer);
+                return pr_core::SessionEvent::AudioPitch { pitch: var_pitch };
             }
             9 => {
+                return pr_core::SessionEvent::AudioClose;
+            }
+            10 => {
                 let mut var_width = <u32>::sse_decode(deserializer);
                 let mut var_height = <u32>::sse_decode(deserializer);
                 let mut var_rgba = <Vec<u8>>::sse_decode(deserializer);
@@ -2552,7 +2637,7 @@ impl SseDecode for pr_core::SessionEvent {
                     rgba: var_rgba,
                 };
             }
-            10 => {
+            11 => {
                 let mut var_x = <u32>::sse_decode(deserializer);
                 let mut var_y = <u32>::sse_decode(deserializer);
                 let mut var_width = <u32>::sse_decode(deserializer);
@@ -3215,13 +3300,16 @@ impl flutter_rust_bridge::IntoDart for FrbWrapper<pr_core::SessionEvent> {
                 right.into_into_dart().into_dart(),
             ]
             .into_dart(),
-            pr_core::SessionEvent::AudioClose => [8.into_dart()].into_dart(),
+            pr_core::SessionEvent::AudioPitch { pitch } => {
+                [8.into_dart(), pitch.into_into_dart().into_dart()].into_dart()
+            }
+            pr_core::SessionEvent::AudioClose => [9.into_dart()].into_dart(),
             pr_core::SessionEvent::Frame {
                 width,
                 height,
                 rgba,
             } => [
-                9.into_dart(),
+                10.into_dart(),
                 width.into_into_dart().into_dart(),
                 height.into_into_dart().into_dart(),
                 rgba.into_into_dart().into_dart(),
@@ -3234,7 +3322,7 @@ impl flutter_rust_bridge::IntoDart for FrbWrapper<pr_core::SessionEvent> {
                 height,
                 rgba,
             } => [
-                10.into_dart(),
+                11.into_dart(),
                 x.into_into_dart().into_dart(),
                 y.into_into_dart().into_dart(),
                 width.into_into_dart().into_dart(),
@@ -3902,15 +3990,19 @@ impl SseEncode for pr_core::SessionEvent {
                 <u16>::sse_encode(left, serializer);
                 <u16>::sse_encode(right, serializer);
             }
-            pr_core::SessionEvent::AudioClose => {
+            pr_core::SessionEvent::AudioPitch { pitch } => {
                 <i32>::sse_encode(8, serializer);
+                <u32>::sse_encode(pitch, serializer);
+            }
+            pr_core::SessionEvent::AudioClose => {
+                <i32>::sse_encode(9, serializer);
             }
             pr_core::SessionEvent::Frame {
                 width,
                 height,
                 rgba,
             } => {
-                <i32>::sse_encode(9, serializer);
+                <i32>::sse_encode(10, serializer);
                 <u32>::sse_encode(width, serializer);
                 <u32>::sse_encode(height, serializer);
                 <Vec<u8>>::sse_encode(rgba, serializer);
@@ -3922,7 +4014,7 @@ impl SseEncode for pr_core::SessionEvent {
                 height,
                 rgba,
             } => {
-                <i32>::sse_encode(10, serializer);
+                <i32>::sse_encode(11, serializer);
                 <u32>::sse_encode(x, serializer);
                 <u32>::sse_encode(y, serializer);
                 <u32>::sse_encode(width, serializer);
@@ -4666,8 +4758,14 @@ mod io {
                         right: ans.right.cst_decode(),
                     }
                 }
-                8 => pr_core::SessionEvent::AudioClose,
-                9 => {
+                8 => {
+                    let ans = unsafe { self.kind.AudioPitch };
+                    pr_core::SessionEvent::AudioPitch {
+                        pitch: ans.pitch.cst_decode(),
+                    }
+                }
+                9 => pr_core::SessionEvent::AudioClose,
+                10 => {
                     let ans = unsafe { self.kind.Frame };
                     pr_core::SessionEvent::Frame {
                         width: ans.width.cst_decode(),
@@ -4675,7 +4773,7 @@ mod io {
                         rgba: ans.rgba.cst_decode(),
                     }
                 }
-                10 => {
+                11 => {
                     let ans = unsafe { self.kind.FramePatch };
                     pr_core::SessionEvent::FramePatch {
                         x: ans.x.cst_decode(),
@@ -5072,6 +5170,23 @@ mod io {
     #[unsafe(no_mangle)]
     pub extern "C" fn frbgen_p2p_remote_flutter_wire__crate__FfiAudioPlayer_open(port_: i64) {
         wire__crate__FfiAudioPlayer_open_impl(port_)
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn frbgen_p2p_remote_flutter_wire__crate__FfiAudioPlayer_pitch(
+        port_: i64,
+        that: usize,
+    ) {
+        wire__crate__FfiAudioPlayer_pitch_impl(port_, that)
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn frbgen_p2p_remote_flutter_wire__crate__FfiAudioPlayer_set_pitch(
+        port_: i64,
+        that: usize,
+        pitch: u32,
+    ) {
+        wire__crate__FfiAudioPlayer_set_pitch_impl(port_, that, pitch)
     }
 
     #[unsafe(no_mangle)]
@@ -6001,6 +6116,7 @@ mod io {
         HostCertificate: wire_cst_SessionEvent_HostCertificate,
         AudioPcm: wire_cst_SessionEvent_AudioPcm,
         AudioVolume: wire_cst_SessionEvent_AudioVolume,
+        AudioPitch: wire_cst_SessionEvent_AudioPitch,
         Frame: wire_cst_SessionEvent_Frame,
         FramePatch: wire_cst_SessionEvent_FramePatch,
         nil__: (),
@@ -6040,6 +6156,11 @@ mod io {
     pub struct wire_cst_SessionEvent_AudioVolume {
         left: u16,
         right: u16,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct wire_cst_SessionEvent_AudioPitch {
+        pitch: u32,
     }
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -6532,13 +6653,16 @@ mod web {
                     left: self_.get(1).cst_decode(),
                     right: self_.get(2).cst_decode(),
                 },
-                8 => pr_core::SessionEvent::AudioClose,
-                9 => pr_core::SessionEvent::Frame {
+                8 => pr_core::SessionEvent::AudioPitch {
+                    pitch: self_.get(1).cst_decode(),
+                },
+                9 => pr_core::SessionEvent::AudioClose,
+                10 => pr_core::SessionEvent::Frame {
                     width: self_.get(1).cst_decode(),
                     height: self_.get(2).cst_decode(),
                     rgba: self_.get(3).cst_decode(),
                 },
-                10 => pr_core::SessionEvent::FramePatch {
+                11 => pr_core::SessionEvent::FramePatch {
                     x: self_.get(1).cst_decode(),
                     y: self_.get(2).cst_decode(),
                     width: self_.get(3).cst_decode(),
@@ -7032,6 +7156,23 @@ mod web {
         port_: flutter_rust_bridge::for_generated::MessagePort,
     ) {
         wire__crate__FfiAudioPlayer_open_impl(port_)
+    }
+
+    #[wasm_bindgen]
+    pub fn wire__crate__FfiAudioPlayer_pitch(
+        port_: flutter_rust_bridge::for_generated::MessagePort,
+        that: flutter_rust_bridge::for_generated::wasm_bindgen::JsValue,
+    ) {
+        wire__crate__FfiAudioPlayer_pitch_impl(port_, that)
+    }
+
+    #[wasm_bindgen]
+    pub fn wire__crate__FfiAudioPlayer_set_pitch(
+        port_: flutter_rust_bridge::for_generated::MessagePort,
+        that: flutter_rust_bridge::for_generated::wasm_bindgen::JsValue,
+        pitch: u32,
+    ) {
+        wire__crate__FfiAudioPlayer_set_pitch_impl(port_, that, pitch)
     }
 
     #[wasm_bindgen]

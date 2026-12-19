@@ -210,6 +210,10 @@ typedef struct wire_cst_SessionEvent_AudioVolume {
   uint16_t right;
 } wire_cst_SessionEvent_AudioVolume;
 
+typedef struct wire_cst_SessionEvent_AudioPitch {
+  uint32_t pitch;
+} wire_cst_SessionEvent_AudioPitch;
+
 typedef struct wire_cst_SessionEvent_Frame {
   uint32_t width;
   uint32_t height;
@@ -231,6 +235,7 @@ typedef union SessionEventKind {
   struct wire_cst_SessionEvent_HostCertificate HostCertificate;
   struct wire_cst_SessionEvent_AudioPcm AudioPcm;
   struct wire_cst_SessionEvent_AudioVolume AudioVolume;
+  struct wire_cst_SessionEvent_AudioPitch AudioPitch;
   struct wire_cst_SessionEvent_Frame Frame;
   struct wire_cst_SessionEvent_FramePatch FramePatch;
 } SessionEventKind;
@@ -350,6 +355,12 @@ void frbgen_p2p_remote_flutter_wire__crate__FfiAudioPlayer_close(int64_t port_, 
 void frbgen_p2p_remote_flutter_wire__crate__FfiAudioPlayer_flush(int64_t port_, uintptr_t that);
 
 void frbgen_p2p_remote_flutter_wire__crate__FfiAudioPlayer_open(int64_t port_);
+
+void frbgen_p2p_remote_flutter_wire__crate__FfiAudioPlayer_pitch(int64_t port_, uintptr_t that);
+
+void frbgen_p2p_remote_flutter_wire__crate__FfiAudioPlayer_set_pitch(int64_t port_,
+                                                                     uintptr_t that,
+                                                                     uint32_t pitch);
 
 void frbgen_p2p_remote_flutter_wire__crate__FfiAudioPlayer_set_volume(int64_t port_,
                                                                       uintptr_t that,
@@ -591,6 +602,8 @@ static int64_t dummy_method_to_enforce_bundling(void) {
     dummy_var ^= ((int64_t) (void*) frbgen_p2p_remote_flutter_wire__crate__FfiAudioPlayer_close);
     dummy_var ^= ((int64_t) (void*) frbgen_p2p_remote_flutter_wire__crate__FfiAudioPlayer_flush);
     dummy_var ^= ((int64_t) (void*) frbgen_p2p_remote_flutter_wire__crate__FfiAudioPlayer_open);
+    dummy_var ^= ((int64_t) (void*) frbgen_p2p_remote_flutter_wire__crate__FfiAudioPlayer_pitch);
+    dummy_var ^= ((int64_t) (void*) frbgen_p2p_remote_flutter_wire__crate__FfiAudioPlayer_set_pitch);
     dummy_var ^= ((int64_t) (void*) frbgen_p2p_remote_flutter_wire__crate__FfiAudioPlayer_set_volume);
     dummy_var ^= ((int64_t) (void*) frbgen_p2p_remote_flutter_wire__crate__FfiAudioPlayer_volume);
     dummy_var ^= ((int64_t) (void*) frbgen_p2p_remote_flutter_wire__crate__FfiAudioPlayer_write_pcm);

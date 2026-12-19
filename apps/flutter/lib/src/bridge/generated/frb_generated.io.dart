@@ -1178,15 +1178,21 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
       wireObj.kind.AudioVolume.right = pre_right;
       return;
     }
-    if (apiObj is SessionEvent_AudioClose) {
+    if (apiObj is SessionEvent_AudioPitch) {
+      var pre_pitch = cst_encode_u_32(apiObj.pitch);
       wireObj.tag = 8;
+      wireObj.kind.AudioPitch.pitch = pre_pitch;
+      return;
+    }
+    if (apiObj is SessionEvent_AudioClose) {
+      wireObj.tag = 9;
       return;
     }
     if (apiObj is SessionEvent_Frame) {
       var pre_width = cst_encode_u_32(apiObj.width);
       var pre_height = cst_encode_u_32(apiObj.height);
       var pre_rgba = cst_encode_list_prim_u_8_strict(apiObj.rgba);
-      wireObj.tag = 9;
+      wireObj.tag = 10;
       wireObj.kind.Frame.width = pre_width;
       wireObj.kind.Frame.height = pre_height;
       wireObj.kind.Frame.rgba = pre_rgba;
@@ -1198,7 +1204,7 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
       var pre_width = cst_encode_u_32(apiObj.width);
       var pre_height = cst_encode_u_32(apiObj.height);
       var pre_rgba = cst_encode_list_prim_u_8_strict(apiObj.rgba);
-      wireObj.tag = 10;
+      wireObj.tag = 11;
       wireObj.kind.FramePatch.x = pre_x;
       wireObj.kind.FramePatch.y = pre_y;
       wireObj.kind.FramePatch.width = pre_width;
@@ -1911,6 +1917,30 @@ class RustLibWire implements BaseWire {
   );
   late final _wire__crate__FfiAudioPlayer_open =
       _wire__crate__FfiAudioPlayer_openPtr.asFunction<void Function(int)>();
+
+  void wire__crate__FfiAudioPlayer_pitch(int port_, int that) {
+    return _wire__crate__FfiAudioPlayer_pitch(port_, that);
+  }
+
+  late final _wire__crate__FfiAudioPlayer_pitchPtr =
+      _lookup<ffi.NativeFunction<ffi.Void Function(ffi.Int64, ffi.UintPtr)>>(
+    'frbgen_p2p_remote_flutter_wire__crate__FfiAudioPlayer_pitch',
+  );
+  late final _wire__crate__FfiAudioPlayer_pitch =
+      _wire__crate__FfiAudioPlayer_pitchPtr
+          .asFunction<void Function(int, int)>();
+
+  void wire__crate__FfiAudioPlayer_set_pitch(int port_, int that, int pitch) {
+    return _wire__crate__FfiAudioPlayer_set_pitch(port_, that, pitch);
+  }
+
+  late final _wire__crate__FfiAudioPlayer_set_pitchPtr = _lookup<
+          ffi.NativeFunction<
+              ffi.Void Function(ffi.Int64, ffi.UintPtr, ffi.Uint32)>>(
+      'frbgen_p2p_remote_flutter_wire__crate__FfiAudioPlayer_set_pitch');
+  late final _wire__crate__FfiAudioPlayer_set_pitch =
+      _wire__crate__FfiAudioPlayer_set_pitchPtr
+          .asFunction<void Function(int, int, int)>();
 
   void wire__crate__FfiAudioPlayer_set_volume(
     int port_,
@@ -3460,6 +3490,11 @@ final class wire_cst_SessionEvent_AudioVolume extends ffi.Struct {
   external int right;
 }
 
+final class wire_cst_SessionEvent_AudioPitch extends ffi.Struct {
+  @ffi.Uint32()
+  external int pitch;
+}
+
 final class wire_cst_SessionEvent_Frame extends ffi.Struct {
   @ffi.Uint32()
   external int width;
@@ -3498,6 +3533,8 @@ final class SessionEventKind extends ffi.Union {
   external wire_cst_SessionEvent_AudioPcm AudioPcm;
 
   external wire_cst_SessionEvent_AudioVolume AudioVolume;
+
+  external wire_cst_SessionEvent_AudioPitch AudioPitch;
 
   external wire_cst_SessionEvent_Frame Frame;
 

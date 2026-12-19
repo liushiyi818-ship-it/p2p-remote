@@ -264,6 +264,8 @@ class FrbPrFfiBridge implements PrFfiBridge {
           ),
         frb_core.SessionEvent_AudioVolume(:final left, :final right) =>
           SessionAudioVolume(left: left, right: right),
+        frb_core.SessionEvent_AudioPitch(:final pitch) =>
+          SessionAudioPitch(pitch: pitch),
         frb_core.SessionEvent_AudioClose() => const SessionAudioClose(),
         frb_core.SessionEvent_Frame(:final width, :final height, :final rgba) =>
           SessionFrame(width: width, height: height, rgba: rgba),
@@ -495,6 +497,17 @@ class _FrbAudioPlayerHandle implements AudioPlayerHandle {
     final current = await _player.volume();
     return AudioVolumeLevel(left: current.left, right: current.right);
   }
+
+  @override
+  Future<void> setPitch(int pitch) {
+    if (pitch < 0 || pitch > 0xFFFFFFFF) {
+      throw RangeError.range(pitch, 0, 0xFFFFFFFF, 'pitch');
+    }
+    return _player.setPitch(pitch: pitch);
+  }
+
+  @override
+  Future<int> pitch() => _player.pitch();
 
   @override
   Future<void> flush() => _player.flush();

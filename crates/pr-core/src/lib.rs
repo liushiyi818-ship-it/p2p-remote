@@ -109,6 +109,10 @@ pub enum SessionEvent {
         left: u16,
         right: u16,
     },
+    /// 服务端调整音频输出音调（16.16 定点数，0x10000 为原始音调）。
+    AudioPitch {
+        pitch: u32,
+    },
     /// 服务端关闭音频输出流。
     AudioClose,
     /// 远端帧缓冲快照（RGBA8，每像素 4 字节 `R, G, B, A`，按行紧密排列）。

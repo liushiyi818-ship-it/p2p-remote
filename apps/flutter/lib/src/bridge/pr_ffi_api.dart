@@ -114,6 +114,13 @@ final class SessionAudioVolume extends SessionEvent {
   final int right;
 }
 
+/// 服务端调整音频输出音调（16.16 定点数，0x10000 为原始音调）。
+final class SessionAudioPitch extends SessionEvent {
+  const SessionAudioPitch({required this.pitch});
+
+  final int pitch;
+}
+
 /// 服务端关闭音频输出流。
 final class SessionAudioClose extends SessionEvent {
   const SessionAudioClose();
@@ -220,6 +227,10 @@ abstract class AudioPlayerHandle {
   });
   Future<void> setVolume(AudioVolumeLevel volume);
   Future<AudioVolumeLevel> volume();
+
+  /// 记录服务端请求的输出音调（16.16 定点数，0x10000 为原始音调）。
+  Future<void> setPitch(int pitch);
+  Future<int> pitch();
   Future<void> flush();
 
   /// 释放底层输出设备；返回是否确实关闭了一个打开的播放器。
@@ -602,9 +613,11 @@ class MockPrFfiBridge implements PrFfiBridge {
 
 class MockAudioPlayer implements AudioPlayerHandle {
   AudioVolumeLevel _volume = AudioVolumeLevel.full;
+  int _pitch = 0x10000;
   bool _closed = false;
   final List<List<int>> pcmWrites = [];
   final List<AudioVolumeLevel> volumeSets = [];
+  final List<int> pitchSets = [];
   int flushCount = 0;
 
   bool get isClosed => _closed;
@@ -645,6 +658,18 @@ class MockAudioPlayer implements AudioPlayerHandle {
 
   @override
   Future<AudioVolumeLevel> volume() async => _volume;
+
+  @override
+  Future<void> setPitch(int pitch) async {
+    if (pitch < 0 || pitch > 0xFFFFFFFF) {
+      throw RangeError.range(pitch, 0, 0xFFFFFFFF, 'pitch');
+    }
+    _pitch = pitch;
+    pitchSets.add(pitch);
+  }
+
+  @override
+  Future<int> pitch() async => _pitch;
 
   @override
   Future<void> flush() async {

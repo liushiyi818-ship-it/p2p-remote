@@ -611,6 +611,7 @@ extension SessionEventPatterns on SessionEvent {
     TResult Function(SessionEvent_HostCertificate value)? hostCertificate,
     TResult Function(SessionEvent_AudioPcm value)? audioPcm,
     TResult Function(SessionEvent_AudioVolume value)? audioVolume,
+    TResult Function(SessionEvent_AudioPitch value)? audioPitch,
     TResult Function(SessionEvent_AudioClose value)? audioClose,
     TResult Function(SessionEvent_Frame value)? frame,
     TResult Function(SessionEvent_FramePatch value)? framePatch,
@@ -634,6 +635,8 @@ extension SessionEventPatterns on SessionEvent {
         return audioPcm(_that);
       case SessionEvent_AudioVolume() when audioVolume != null:
         return audioVolume(_that);
+      case SessionEvent_AudioPitch() when audioPitch != null:
+        return audioPitch(_that);
       case SessionEvent_AudioClose() when audioClose != null:
         return audioClose(_that);
       case SessionEvent_Frame() when frame != null:
@@ -669,6 +672,7 @@ extension SessionEventPatterns on SessionEvent {
         hostCertificate,
     required TResult Function(SessionEvent_AudioPcm value) audioPcm,
     required TResult Function(SessionEvent_AudioVolume value) audioVolume,
+    required TResult Function(SessionEvent_AudioPitch value) audioPitch,
     required TResult Function(SessionEvent_AudioClose value) audioClose,
     required TResult Function(SessionEvent_Frame value) frame,
     required TResult Function(SessionEvent_FramePatch value) framePatch,
@@ -691,6 +695,8 @@ extension SessionEventPatterns on SessionEvent {
         return audioPcm(_that);
       case SessionEvent_AudioVolume():
         return audioVolume(_that);
+      case SessionEvent_AudioPitch():
+        return audioPitch(_that);
       case SessionEvent_AudioClose():
         return audioClose(_that);
       case SessionEvent_Frame():
@@ -722,6 +728,7 @@ extension SessionEventPatterns on SessionEvent {
     TResult? Function(SessionEvent_HostCertificate value)? hostCertificate,
     TResult? Function(SessionEvent_AudioPcm value)? audioPcm,
     TResult? Function(SessionEvent_AudioVolume value)? audioVolume,
+    TResult? Function(SessionEvent_AudioPitch value)? audioPitch,
     TResult? Function(SessionEvent_AudioClose value)? audioClose,
     TResult? Function(SessionEvent_Frame value)? frame,
     TResult? Function(SessionEvent_FramePatch value)? framePatch,
@@ -744,6 +751,8 @@ extension SessionEventPatterns on SessionEvent {
         return audioPcm(_that);
       case SessionEvent_AudioVolume() when audioVolume != null:
         return audioVolume(_that);
+      case SessionEvent_AudioPitch() when audioPitch != null:
+        return audioPitch(_that);
       case SessionEvent_AudioClose() when audioClose != null:
         return audioClose(_that);
       case SessionEvent_Frame() when frame != null:
@@ -780,6 +789,7 @@ extension SessionEventPatterns on SessionEvent {
             int sampleRate, int channels, int timestamp, Int16List pcm)?
         audioPcm,
     TResult Function(int left, int right)? audioVolume,
+    TResult Function(int pitch)? audioPitch,
     TResult Function()? audioClose,
     TResult Function(int width, int height, Uint8List rgba)? frame,
     TResult Function(int x, int y, int width, int height, Uint8List rgba)?
@@ -805,6 +815,8 @@ extension SessionEventPatterns on SessionEvent {
             _that.sampleRate, _that.channels, _that.timestamp, _that.pcm);
       case SessionEvent_AudioVolume() when audioVolume != null:
         return audioVolume(_that.left, _that.right);
+      case SessionEvent_AudioPitch() when audioPitch != null:
+        return audioPitch(_that.pitch);
       case SessionEvent_AudioClose() when audioClose != null:
         return audioClose();
       case SessionEvent_Frame() when frame != null:
@@ -844,6 +856,7 @@ extension SessionEventPatterns on SessionEvent {
             int sampleRate, int channels, int timestamp, Int16List pcm)
         audioPcm,
     required TResult Function(int left, int right) audioVolume,
+    required TResult Function(int pitch) audioPitch,
     required TResult Function() audioClose,
     required TResult Function(int width, int height, Uint8List rgba) frame,
     required TResult Function(
@@ -869,6 +882,8 @@ extension SessionEventPatterns on SessionEvent {
             _that.sampleRate, _that.channels, _that.timestamp, _that.pcm);
       case SessionEvent_AudioVolume():
         return audioVolume(_that.left, _that.right);
+      case SessionEvent_AudioPitch():
+        return audioPitch(_that.pitch);
       case SessionEvent_AudioClose():
         return audioClose();
       case SessionEvent_Frame():
@@ -904,6 +919,7 @@ extension SessionEventPatterns on SessionEvent {
             int sampleRate, int channels, int timestamp, Int16List pcm)?
         audioPcm,
     TResult? Function(int left, int right)? audioVolume,
+    TResult? Function(int pitch)? audioPitch,
     TResult? Function()? audioClose,
     TResult? Function(int width, int height, Uint8List rgba)? frame,
     TResult? Function(int x, int y, int width, int height, Uint8List rgba)?
@@ -928,6 +944,8 @@ extension SessionEventPatterns on SessionEvent {
             _that.sampleRate, _that.channels, _that.timestamp, _that.pcm);
       case SessionEvent_AudioVolume() when audioVolume != null:
         return audioVolume(_that.left, _that.right);
+      case SessionEvent_AudioPitch() when audioPitch != null:
+        return audioPitch(_that.pitch);
       case SessionEvent_AudioClose() when audioClose != null:
         return audioClose();
       case SessionEvent_Frame() when frame != null:
@@ -1439,6 +1457,73 @@ class _$SessionEvent_AudioVolumeCopyWithImpl<$Res>
       right: null == right
           ? _self.right
           : right // ignore: cast_nullable_to_non_nullable
+              as int,
+    ));
+  }
+}
+
+/// @nodoc
+
+class SessionEvent_AudioPitch extends SessionEvent {
+  const SessionEvent_AudioPitch({required this.pitch}) : super._();
+
+  final int pitch;
+
+  /// Create a copy of SessionEvent
+  /// with the given fields replaced by the non-null parameter values.
+  @JsonKey(includeFromJson: false, includeToJson: false)
+  @pragma('vm:prefer-inline')
+  $SessionEvent_AudioPitchCopyWith<SessionEvent_AudioPitch> get copyWith =>
+      _$SessionEvent_AudioPitchCopyWithImpl<SessionEvent_AudioPitch>(
+          this, _$identity);
+
+  @override
+  bool operator ==(Object other) {
+    return identical(this, other) ||
+        (other.runtimeType == runtimeType &&
+            other is SessionEvent_AudioPitch &&
+            (identical(other.pitch, pitch) || other.pitch == pitch));
+  }
+
+  @override
+  int get hashCode {
+    return Object.hash(runtimeType, pitch);
+  }
+
+  @override
+  String toString() {
+    return 'SessionEvent.audioPitch(pitch: $pitch)';
+  }
+}
+
+/// @nodoc
+abstract mixin class $SessionEvent_AudioPitchCopyWith<$Res>
+    implements $SessionEventCopyWith<$Res> {
+  factory $SessionEvent_AudioPitchCopyWith(SessionEvent_AudioPitch value,
+          $Res Function(SessionEvent_AudioPitch) _then) =
+      _$SessionEvent_AudioPitchCopyWithImpl;
+  @useResult
+  $Res call({int pitch});
+}
+
+/// @nodoc
+class _$SessionEvent_AudioPitchCopyWithImpl<$Res>
+    implements $SessionEvent_AudioPitchCopyWith<$Res> {
+  _$SessionEvent_AudioPitchCopyWithImpl(this._self, this._then);
+
+  final SessionEvent_AudioPitch _self;
+  final $Res Function(SessionEvent_AudioPitch) _then;
+
+  /// Create a copy of SessionEvent
+  /// with the given fields replaced by the non-null parameter values.
+  @pragma('vm:prefer-inline')
+  $Res call({
+    Object? pitch = null,
+  }) {
+    return _then(SessionEvent_AudioPitch(
+      pitch: null == pitch
+          ? _self.pitch
+          : pitch // ignore: cast_nullable_to_non_nullable
               as int,
     ));
   }

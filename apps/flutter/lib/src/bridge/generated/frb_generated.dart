@@ -75,7 +75,7 @@ class RustLib extends BaseEntrypoint<RustLibApi, RustLibApiImpl, RustLibWire> {
   String get codegenVersion => '2.13.0';
 
   @override
-  int get rustContentHash => -420371667;
+  int get rustContentHash => -2099443726;
 
   static const kDefaultExternalLibraryLoaderConfig =
       ExternalLibraryLoaderConfig(
@@ -120,6 +120,11 @@ abstract class RustLibApi extends BaseApi {
   Future<void> crateFfiAudioPlayerFlush({required FfiAudioPlayer that});
 
   Future<FfiAudioPlayer> crateFfiAudioPlayerOpen();
+
+  Future<int> crateFfiAudioPlayerPitch({required FfiAudioPlayer that});
+
+  Future<void> crateFfiAudioPlayerSetPitch(
+      {required FfiAudioPlayer that, required int pitch});
 
   Future<void> crateFfiAudioPlayerSetVolume(
       {required FfiAudioPlayer that, required int left, required int right});
@@ -652,6 +657,57 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   TaskConstMeta get kCrateFfiAudioPlayerOpenConstMeta => const TaskConstMeta(
         debugName: "FfiAudioPlayer_open",
         argNames: [],
+      );
+
+  @override
+  Future<int> crateFfiAudioPlayerPitch({required FfiAudioPlayer that}) {
+    return handler.executeNormal(NormalTask(
+      callFfi: (port_) {
+        var arg0 =
+            cst_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerFfiAudioPlayer(
+                that);
+        return wire.wire__crate__FfiAudioPlayer_pitch(port_, arg0);
+      },
+      codec: DcoCodec(
+        decodeSuccessData: dco_decode_u_32,
+        decodeErrorData: null,
+      ),
+      constMeta: kCrateFfiAudioPlayerPitchConstMeta,
+      argValues: [that],
+      apiImpl: this,
+    ));
+  }
+
+  TaskConstMeta get kCrateFfiAudioPlayerPitchConstMeta => const TaskConstMeta(
+        debugName: "FfiAudioPlayer_pitch",
+        argNames: ["that"],
+      );
+
+  @override
+  Future<void> crateFfiAudioPlayerSetPitch(
+      {required FfiAudioPlayer that, required int pitch}) {
+    return handler.executeNormal(NormalTask(
+      callFfi: (port_) {
+        var arg0 =
+            cst_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerFfiAudioPlayer(
+                that);
+        var arg1 = cst_encode_u_32(pitch);
+        return wire.wire__crate__FfiAudioPlayer_set_pitch(port_, arg0, arg1);
+      },
+      codec: DcoCodec(
+        decodeSuccessData: dco_decode_unit,
+        decodeErrorData: null,
+      ),
+      constMeta: kCrateFfiAudioPlayerSetPitchConstMeta,
+      argValues: [that, pitch],
+      apiImpl: this,
+    ));
+  }
+
+  TaskConstMeta get kCrateFfiAudioPlayerSetPitchConstMeta =>
+      const TaskConstMeta(
+        debugName: "FfiAudioPlayer_set_pitch",
+        argNames: ["that", "pitch"],
       );
 
   @override
@@ -2303,14 +2359,18 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           right: dco_decode_u_16(raw[2]),
         );
       case 8:
-        return const SessionEvent_AudioClose();
+        return SessionEvent_AudioPitch(
+          pitch: dco_decode_u_32(raw[1]),
+        );
       case 9:
+        return const SessionEvent_AudioClose();
+      case 10:
         return SessionEvent_Frame(
           width: dco_decode_u_32(raw[1]),
           height: dco_decode_u_32(raw[2]),
           rgba: dco_decode_list_prim_u_8_strict(raw[3]),
         );
-      case 10:
+      case 11:
         return SessionEvent_FramePatch(
           x: dco_decode_u_32(raw[1]),
           y: dco_decode_u_32(raw[2]),
@@ -3128,14 +3188,17 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         var var_right = sse_decode_u_16(deserializer);
         return SessionEvent_AudioVolume(left: var_left, right: var_right);
       case 8:
-        return const SessionEvent_AudioClose();
+        var var_pitch = sse_decode_u_32(deserializer);
+        return SessionEvent_AudioPitch(pitch: var_pitch);
       case 9:
+        return const SessionEvent_AudioClose();
+      case 10:
         var var_width = sse_decode_u_32(deserializer);
         var var_height = sse_decode_u_32(deserializer);
         var var_rgba = sse_decode_list_prim_u_8_strict(deserializer);
         return SessionEvent_Frame(
             width: var_width, height: var_height, rgba: var_rgba);
-      case 10:
+      case 11:
         var var_x = sse_decode_u_32(deserializer);
         var var_y = sse_decode_u_32(deserializer);
         var var_width = sse_decode_u_32(deserializer);
@@ -4134,14 +4197,17 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         sse_encode_i_32(7, serializer);
         sse_encode_u_16(left, serializer);
         sse_encode_u_16(right, serializer);
-      case SessionEvent_AudioClose():
+      case SessionEvent_AudioPitch(pitch: final pitch):
         sse_encode_i_32(8, serializer);
+        sse_encode_u_32(pitch, serializer);
+      case SessionEvent_AudioClose():
+        sse_encode_i_32(9, serializer);
       case SessionEvent_Frame(
           width: final width,
           height: final height,
           rgba: final rgba
         ):
-        sse_encode_i_32(9, serializer);
+        sse_encode_i_32(10, serializer);
         sse_encode_u_32(width, serializer);
         sse_encode_u_32(height, serializer);
         sse_encode_list_prim_u_8_strict(rgba, serializer);
@@ -4152,7 +4218,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           height: final height,
           rgba: final rgba
         ):
-        sse_encode_i_32(10, serializer);
+        sse_encode_i_32(11, serializer);
         sse_encode_u_32(x, serializer);
         sse_encode_u_32(y, serializer);
         sse_encode_u_32(width, serializer);
@@ -4315,6 +4381,15 @@ class FfiAudioPlayerImpl extends RustOpaque implements FfiAudioPlayer {
   Future<void> flush() => RustLib.instance.api.crateFfiAudioPlayerFlush(
         that: this,
       );
+
+  Future<int> pitch() => RustLib.instance.api.crateFfiAudioPlayerPitch(
+        that: this,
+      );
+
+  /// 记录服务端请求的输出音调（16.16 定点数，0x10000 为原始音调）。
+  /// 当前平台音频输出后端不改变实际播放音调，仅保留最近一次设置值。
+  Future<void> setPitch({required int pitch}) => RustLib.instance.api
+      .crateFfiAudioPlayerSetPitch(that: this, pitch: pitch);
 
   Future<void> setVolume({required int left, required int right}) =>
       RustLib.instance.api
