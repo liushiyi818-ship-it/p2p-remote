@@ -9,3 +9,7 @@
      - macOS / iOS 使用 `uniffi`（Swift），由 Apple 团队维护 `apps/apple/`。
   3. 解码器策略：Windows 优先 D3D11VA/FFmpeg，Android 使用 MediaCodec（默认 H.264 4:2:0，避免 4:4:4 硬解兼容问题）。
   4. CI 默认覆盖 `ubuntu-latest` 与 `windows-latest`；Apple 端构建流由 Apple 团队补充。
+
+## 修订（2026-12-19）
+
+当前产品范围收敛为 **Windows（被控端，零安装，使用系统自带 RDP 服务）+ Android（控制端）**。`apps/flutter` 仅交付 Android 控制端客户端，不开发/交付 Windows 控制端客户端，也不规划 D3D11 客户端纹理任务；`apps/flutter/windows/` 仅作为开发机上的本机测试载体。视频解码平台层聚焦 Android `MediaCodec` + `SurfaceTexture`。共享 Rust 内核与 `crates/pr-ffi` 契约边界不变。

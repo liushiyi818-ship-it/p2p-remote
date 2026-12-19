@@ -7,7 +7,9 @@
 - 参考 AGPL/GPL 项目（如 iShareScreen、pippin、macvnc、OpenScreens）时**只读文档与公开测试向量，不抄代码**。
 - 可借鉴 MIT 项目（zDesk、rootshellVNC），需保留版权声明。
 
-## Apple 屏幕共享高性能模式（RFB 003.889）
+## Apple 屏幕共享高性能模式（RFB 003.889，非当前范围）
+
+> 当前产品仅做 Windows 被控端与 Android 控制端之间的远程连接，以下 Apple 协议记录保留作内核参考，不在当前实施范围。
 - 版本握手：`RFB 003.889\n`
 - 安全类型：type 33（RSA1 信封 + SRP-6a：4096-bit / g=5 / SHA-512 / PBKDF2）
 - 包装密钥：`SHA256(K)[0:16]`

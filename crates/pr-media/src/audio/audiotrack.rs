@@ -142,7 +142,7 @@ impl AudioTrackSink {
     /// 使用已通过 [`set_java_vm_from_jni_env`] 注册的 `JavaVM*` 创建播放器。
     pub fn new() -> Result<Self> {
         let vm = registered_java_vm().ok_or(CoreError::Unimplemented(
-            "Android AudioTrack requires a registered JavaVM; call set_java_vm_from_jni_env (or prdesk_android_bind_jni_env) from a Java native method first",
+            "Android AudioTrack requires a registered JavaVM; call set_java_vm_from_jni_env (or prdesk_android_bind_jni_env) from a Java native method first".to_owned(),
         ))?;
         // SAFETY: `registered_java_vm` 只保存由 `set_java_vm_from_jni_env` 从有效 `JNIEnv` 提取的 `JavaVM*`。
         unsafe { Self::from_java_vm(vm) }

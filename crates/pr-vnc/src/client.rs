@@ -145,6 +145,11 @@ impl<S> VncClient<S> {
         &mut self.session
     }
 
+    /// 拆分为帧缓冲/解码会话与传输层，供调用方用 `tokio::io::split` 并发读写。
+    pub fn into_parts(self) -> (VncSession, VncClientTransport<S>) {
+        (self.session, self.transport)
+    }
+
     pub fn server_init(&self) -> &VncServerInit {
         self.session
             .server_init()
@@ -212,7 +217,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> VncClient<S> {
                     | VncVeNCryptSubtype::TlsVnc
                     | VncVeNCryptSubtype::TlsPlain => {
                         return Err(CoreError::Unimplemented(
-                            "anonymous TLS VeNCrypt subtypes are not supported; use X.509 subtypes",
+                            "anonymous TLS VeNCrypt subtypes are not supported; use X.509 subtypes"
+                                .to_owned(),
                         ));
                     }
                     VncVeNCryptSubtype::X509None
@@ -247,12 +253,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> VncClient<S> {
             | VncSecurityType::RsaAes256NoEncrypt => {
                 let params = RsaAesParams::for_security_type(selected)
                     .expect("RSA-AES security type has params");
-                let credentials = auth
-                    .credentials
-                    .as_ref()
-                    .ok_or_else(|| CoreError::Auth(format!("{selected:?} requires credentials")))?;
-                let rsa_transport =
-                    authenticate_rsa_aes(stream, params, credentials, verify_rsa_host_key).await?;
+                let rsa_transport = authenticate_rsa_aes(
+                    stream,
+                    params,
+                    auth.credentials.as_ref(),
+                    verify_rsa_host_key,
+                )
+                .await?;
                 let mut transport = match rsa_transport {
                     VncRsaAesTransport::Plain(stream) => VncClientTransport::Plain(stream),
                     VncRsaAesTransport::Encrypted(stream) => VncClientTransport::RsaAes(stream),

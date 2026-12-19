@@ -93,7 +93,8 @@ pub fn open_default_sink() -> Result<Box<dyn AudioSink>> {
 #[cfg(not(any(target_os = "windows", target_os = "android")))]
 pub fn open_default_sink() -> Result<Box<dyn AudioSink>> {
     Err(pr_core::CoreError::Unimplemented(
-        "no platform audio sink backend for this target (Windows WASAPI / Android AudioTrack only)",
+        "no platform audio sink backend for this target (Windows WASAPI / Android AudioTrack only)"
+            .to_owned(),
     ))
 }
 

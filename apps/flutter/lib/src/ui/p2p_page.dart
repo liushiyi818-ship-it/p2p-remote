@@ -341,7 +341,7 @@ class _P2pPageState extends State<P2pPage> {
                     key: const Key('p2p-open-session'),
                     onPressed:
                         _tunnelActive ? _openSession : null,
-                    icon: const Icon(Icons.remote_desktop),
+                    icon: const Icon(Icons.desktop_windows),
                     label: const Text('打开远程会话'),
                   ),
               ],

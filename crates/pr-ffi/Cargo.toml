@@ -19,6 +19,16 @@ pr-rdp.workspace = true
 pr-vnc.workspace = true
 pr-ssh.workspace = true
 pr-discovery.workspace = true
+flutter_rust_bridge.workspace = true
 tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+
+[dev-dependencies]
+async-trait = "0.1"
+bytes.workspace = true
+ironrdp-server = { version = "0.14", default-features = false, features = ["helper", "rustls-ring", "egfx"] }
+rand.workspace = true
+rsa.workspace = true
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }

@@ -7,7 +7,7 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use pr_core::{CoreError, Result};
+use crate::ffi_error::{FfiError as CoreError, FfiResult};
 use pr_p2p::{
     connect_guest, connect_host, run_guest_tunnel, run_host_tunnel, GuestConfig, HostConfig,
     TunnelPath,
@@ -63,6 +63,7 @@ pub struct FfiP2pHostConfig {
 }
 
 impl FfiP2pHostConfig {
+    #[flutter_rust_bridge::frb(ignore)]
     pub fn new(
         server: impl Into<String>,
         room: impl Into<String>,
@@ -107,6 +108,7 @@ pub struct FfiP2pGuestConfig {
 }
 
 impl FfiP2pGuestConfig {
+    #[flutter_rust_bridge::frb(ignore)]
     pub fn new(
         server: impl Into<String>,
         room: impl Into<String>,
@@ -202,24 +204,24 @@ impl Drop for FfiP2pTunnel {
 }
 
 /// 从 JSON 反序列化主机侧 P2P 配置。
-pub fn p2p_host_config_from_json(json: &str) -> Result<FfiP2pHostConfig> {
+pub fn p2p_host_config_from_json(json: &str) -> FfiResult<FfiP2pHostConfig> {
     serde_json::from_str(json)
         .map_err(|e| CoreError::Protocol(format!("invalid p2p host config json: {e}")))
 }
 
 /// 从 JSON 反序列化访客侧 P2P 配置。
-pub fn p2p_guest_config_from_json(json: &str) -> Result<FfiP2pGuestConfig> {
+pub fn p2p_guest_config_from_json(json: &str) -> FfiResult<FfiP2pGuestConfig> {
     serde_json::from_str(json)
         .map_err(|e| CoreError::Protocol(format!("invalid p2p guest config json: {e}")))
 }
 
 /// 将 P2P 隧道状态序列化为 JSON。
-pub fn p2p_tunnel_state_to_json(state: &FfiP2pTunnelState) -> Result<String> {
+pub fn p2p_tunnel_state_to_json(state: &FfiP2pTunnelState) -> FfiResult<String> {
     serde_json::to_string(state)
         .map_err(|e| CoreError::Protocol(format!("failed to serialize p2p state: {e}")))
 }
 
-async fn resolve_endpoint(raw: &str) -> Result<SocketAddr> {
+async fn resolve_endpoint(raw: &str) -> FfiResult<SocketAddr> {
     let raw = raw.trim();
     if raw.is_empty() {
         return Err(CoreError::Protocol("empty network endpoint".into()));
@@ -247,7 +249,7 @@ fn punch_window(ms: u64) -> Duration {
 }
 
 /// 启动主机侧 P2P 隧道：注册房间，等待访客配对后把连接转发到 `target`。
-pub async fn start_p2p_host(config: FfiP2pHostConfig) -> Result<FfiP2pTunnel> {
+pub async fn start_p2p_host(config: FfiP2pHostConfig) -> FfiResult<FfiP2pTunnel> {
     let server_addr = resolve_endpoint(&config.server).await?;
     let target_addr = resolve_endpoint(&config.target).await?;
 
@@ -284,7 +286,7 @@ pub async fn start_p2p_host(config: FfiP2pHostConfig) -> Result<FfiP2pTunnel> {
 }
 
 /// 启动访客侧 P2P 隧道：加入房间并在 `listen` 上监听，把连接转发到主机目标服务。
-pub async fn start_p2p_guest(config: FfiP2pGuestConfig) -> Result<FfiP2pTunnel> {
+pub async fn start_p2p_guest(config: FfiP2pGuestConfig) -> FfiResult<FfiP2pTunnel> {
     let server_addr = resolve_endpoint(&config.server).await?;
     let listen_addr = resolve_endpoint(&config.listen).await?;
     let listener = tokio::net::TcpListener::bind(listen_addr).await?;

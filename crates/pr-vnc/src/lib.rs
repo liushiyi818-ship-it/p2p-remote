@@ -17,9 +17,10 @@ pub use rsa_aes::{
 };
 pub use tight::TightDecoderState;
 pub use vencrypt::{
-    authenticate_vencrypt, certificate_sha256, negotiate_vencrypt, upgrade_vencrypt_tls,
-    vnc_auth_exchange, vnc_auth_response, VncCredentials, VncTlsConfig, VncTlsStream, VncTlsTrust,
-    VncTransport, VncVeNCryptSubtype,
+    authenticate_vencrypt, certificate_sha256, negotiate_vencrypt, probe_vencrypt_tls_certificate,
+    upgrade_vencrypt_tls, vnc_auth_exchange, vnc_auth_response, VncCredentials,
+    VncProbedCertificate, VncTlsConfig, VncTlsStream, VncTlsTrust, VncTransport,
+    VncVeNCryptSubtype,
 };
 pub use zrle::{CpixelCodec, ZrleDecoderState};
 
@@ -502,7 +503,7 @@ async fn apply_next_rectangle_inner<R: AsyncRead + Unpin>(
         fb.resize(rect.width, rect.height);
     } else {
         return Err(CoreError::Unimplemented(
-            "unsupported VNC rectangle encoding",
+            "unsupported VNC rectangle encoding".to_owned(),
         ));
     }
     Ok(rect)
@@ -679,7 +680,7 @@ impl VncSession {
         let sec = negotiate_rfb_3_8(stream, &self.config.preferred_security).await?;
         if sec != VncSecurityType::None {
             return Err(CoreError::Unimplemented(
-                "non-None VNC security handshake pending auth driver wiring",
+                "non-None VNC security handshake pending auth driver wiring".to_owned(),
             ));
         }
         read_security_result(stream).await?;
@@ -732,7 +733,8 @@ impl VncSession {
             | VncVeNCryptSubtype::TlsVnc
             | VncVeNCryptSubtype::TlsPlain => {
                 return Err(CoreError::Unimplemented(
-                    "anonymous TLS VeNCrypt subtypes are not supported; use X.509 subtypes",
+                    "anonymous TLS VeNCrypt subtypes are not supported; use X.509 subtypes"
+                        .to_owned(),
                 ));
             }
             VncVeNCryptSubtype::X509None
@@ -769,7 +771,8 @@ impl VncSession {
             )));
         };
         let mut transport =
-            rsa_aes::authenticate_rsa_aes(stream, params, credentials, verify_host_key).await?;
+            rsa_aes::authenticate_rsa_aes(stream, params, Some(credentials), verify_host_key)
+                .await?;
         read_security_result(&mut transport).await?;
         let init = exchange_init(&mut transport, self.config.shared_session).await?;
         self.apply_server_init(&mut transport, init).await?;

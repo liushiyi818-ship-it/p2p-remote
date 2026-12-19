@@ -2,7 +2,8 @@
 
 use std::path::Path;
 
-use pr_core::{CoreError, ProtocolKind, Result};
+use crate::ffi_error::{FfiError as CoreError, FfiResult};
+use pr_core::ProtocolKind;
 use serde::{Deserialize, Serialize};
 
 /// 与 Flutter `RemoteDevice` 对应的设备配置记录。
@@ -20,6 +21,7 @@ pub struct DeviceProfile {
 }
 
 /// 持久化设备库存储（JSON）。
+#[flutter_rust_bridge::frb(opaque)]
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceStore {
     pub devices: Vec<DeviceProfile>,
@@ -30,7 +32,8 @@ impl DeviceStore {
         Self::default()
     }
 
-    pub fn load(path: &Path) -> Result<Self> {
+    #[flutter_rust_bridge::frb(ignore)]
+    pub fn load(path: &Path) -> FfiResult<Self> {
         if !path.exists() {
             return Ok(Self::default());
         }
@@ -39,7 +42,8 @@ impl DeviceStore {
             .map_err(|e| CoreError::Protocol(format!("invalid device store JSON: {e}")))
     }
 
-    pub fn save(&self, path: &Path) -> Result<()> {
+    #[flutter_rust_bridge::frb(ignore)]
+    pub fn save(&self, path: &Path) -> FfiResult<()> {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent)?;
@@ -66,11 +70,28 @@ impl DeviceStore {
         self.devices.len() != before
     }
 
-    pub fn filter_by_protocol(&self, protocol: ProtocolKind) -> Vec<&DeviceProfile> {
+    /// 按协议过滤设备列表（返回副本以便跨语言传递）。
+    pub fn filter_by_protocol(&self, protocol: ProtocolKind) -> Vec<DeviceProfile> {
         self.devices
             .iter()
             .filter(|d| d.protocol == protocol)
+            .cloned()
             .collect()
+    }
+
+    /// 返回全部设备记录副本（供 Flutter 端读取）。
+    pub fn list_devices(&self) -> Vec<DeviceProfile> {
+        self.devices.clone()
+    }
+
+    /// 从指定 JSON 路径加载设备库（跨语言调用入口）。
+    pub fn load_from_path(path: String) -> FfiResult<Self> {
+        Self::load(Path::new(&path))
+    }
+
+    /// 保存设备库到指定 JSON 路径（跨语言调用入口）。
+    pub fn save_to_path(&self, path: String) -> FfiResult<()> {
+        self.save(Path::new(&path))
     }
 }
 

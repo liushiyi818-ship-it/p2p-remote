@@ -10,8 +10,14 @@ environment:
 dependencies:
   flutter:
     sdk: flutter
+  # flutter_rust_bridge 绑定（由 flutter_rust_bridge_codegen 2.13.0 生成）：
+  collection: ^1.19.0
+  crypto: ^3.0.8
+  ffi: ^2.1.4
+  flutter_rust_bridge: 2.13.0
+  freezed_annotation: ^3.1.0
+  path_provider: ^2.1.5
   # M2-4 / M2-6 规划依赖（生成工程后执行 flutter pub get）：
-  # flutter_rust_bridge: ^2.0.0
   # flutter_secure_storage: ^9.2.0
   # xterm: ^4.0.0
   # path_provider: ^2.1.0
@@ -19,7 +25,10 @@ dependencies:
 dev_dependencies:
   flutter_test:
     sdk: flutter
+  build_runner: ^2.17.2
+  ffigen: ^20.1.1
   flutter_lints: ^4.0.0
+  freezed: ^4.0.3
 
 flutter:
   uses-material-design: true

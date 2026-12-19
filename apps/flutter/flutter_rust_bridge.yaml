@@ -1,9 +1,13 @@
 # flutter_rust_bridge v2 代码生成配置（Windows / Android）
 # 在安装 flutter_rust_bridge_codegen 后，于 apps/flutter 目录执行：
 #   flutter_rust_bridge_codegen generate
-rust_input: crate::*
+rust_input: crate,pr-core,pr-decode::DecoderBackend,pr-media::AudioVolume
 rust_root: ../../crates/pr-ffi
 dart_output: lib/src/bridge/generated
 c_output: windows/runner/frb_generated.h
 full_dep: true
 stop_on_error: true
+auto_upgrade_dependency: false
+rust_preamble: "use std::result::Result;"
+llvm_path:
+  - E:/tools/llvm
