@@ -225,6 +225,10 @@ class _SessionPageState extends State<SessionPage> {
   _DisplayFit _fitMode = _DisplayFit.contain;
   bool _forceLandscape = false;
   bool _dockExpanded = true;
+  bool _fullscreen = false;
+  bool _controlsVisible = true;
+  bool _dockExpandedBeforeFullscreen = true;
+  Timer? _controlsHideTimer;
 
   final Map<int, Offset> _touchPointers = {};
   Offset? _twoFingerCenter;
@@ -434,8 +438,7 @@ class _SessionPageState extends State<SessionPage> {
     Uint8List rgba,
   ) async {
     if (width <= 0 || height <= 0 || rgba.length != width * height * 4) return;
-    final signature =
-        _cursorSignature(width, height, hotspotX, hotspotY, rgba);
+    final signature = _cursorSignature(width, height, hotspotX, hotspotY, rgba);
     if (signature == _cursorBitmapSignature && _cursorBitmap != null) {
       if (!_cursorVisible && mounted) {
         _cursorVisible = true;
@@ -627,6 +630,9 @@ class _SessionPageState extends State<SessionPage> {
           _disconnectReason = disconnectReason;
           _snapshot = snapshot ?? current;
         });
+        if (disconnectReason != null && _fullscreen) {
+          _exitFullscreen();
+        }
       }
       if (stopPolling) _stopPolling();
       if (clipboard != null) {
@@ -731,16 +737,16 @@ class _SessionPageState extends State<SessionPage> {
     double scaleY;
     switch (_fitMode) {
       case _DisplayFit.contain:
-        final scale =
-            (vw / width < vh / height ? vw / width : vh / height).clamp(0.0, 1.0);
+        final scale = (vw / width < vh / height ? vw / width : vh / height)
+            .clamp(0.0, 1.0);
         scaleX = scale;
         scaleY = scale;
       case _DisplayFit.fill:
         scaleX = (vw / width).clamp(0.0, 1.0);
         scaleY = (vh / height).clamp(0.0, 1.0);
       case _DisplayFit.cover:
-        final scale =
-            (vw / width > vh / height ? vw / width : vh / height).clamp(0.0, 1.0);
+        final scale = (vw / width > vh / height ? vw / width : vh / height)
+            .clamp(0.0, 1.0);
         scaleX = scale;
         scaleY = scale;
     }
@@ -953,12 +959,72 @@ class _SessionPageState extends State<SessionPage> {
     _showSnack(next ? '已锁定横屏显示' : '已恢复自动旋转');
   }
 
+  static const _controlsAutoHideDelay = Duration(seconds: 4);
+
+  void _cancelControlsHideTimer() {
+    _controlsHideTimer?.cancel();
+    _controlsHideTimer = null;
+  }
+
+  void _scheduleControlsAutoHide() {
+    _cancelControlsHideTimer();
+    if (!_fullscreen) return;
+    _controlsHideTimer = Timer(_controlsAutoHideDelay, () {
+      if (!mounted || !_fullscreen || !_controlsVisible) return;
+      setState(() => _controlsVisible = false);
+    });
+  }
+
+  void _enterFullscreen() {
+    _cancelControlsHideTimer();
+    setState(() {
+      _dockExpandedBeforeFullscreen = _dockExpanded;
+      _dockExpanded = false;
+      _fullscreen = true;
+      _controlsVisible = false;
+    });
+    unawaited(
+      SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky),
+    );
+    _showSnack('已进入全屏，点右侧边缘按钮可显示工具栏');
+  }
+
+  void _exitFullscreen() {
+    _cancelControlsHideTimer();
+    if (!_fullscreen) return;
+    setState(() {
+      _fullscreen = false;
+      _controlsVisible = true;
+      _dockExpanded = _dockExpandedBeforeFullscreen;
+    });
+  }
+
+  void _toggleFullscreen() {
+    if (_fullscreen) {
+      _exitFullscreen();
+    } else {
+      _enterFullscreen();
+    }
+  }
+
+  void _revealControls() {
+    if (!_fullscreen) return;
+    if (!_controlsVisible) {
+      setState(() => _controlsVisible = true);
+    }
+    _scheduleControlsAutoHide();
+  }
+
+  void _handleControlsInteraction() {
+    if (_fullscreen && _controlsVisible) {
+      _scheduleControlsAutoHide();
+    }
+  }
+
   void _togglePointerMode() {
     setState(() => _trackpadMode = !_trackpadMode);
     _showSnack(
-      _trackpadMode
-          ? '触控板模式：单指拖动移动指针，双指滑动滚轮，点按点击'
-          : '直触模式：点按/拖动直接作用于对应位置，长按右键',
+      _trackpadMode ? '触控板模式：单指拖动移动指针，双指滑动滚轮，点按点击' : '直触模式：点按/拖动直接作用于对应位置，长按右键',
     );
   }
 
@@ -1150,8 +1216,8 @@ class _SessionPageState extends State<SessionPage> {
     _cursor = mapped;
     _syncCursorNotifier();
     _holdingPointer = true;
-    widget.bridge.sendPointerButton(
-        id, 0, true, _cursor.dx.round(), _cursor.dy.round());
+    widget.bridge
+        .sendPointerButton(id, 0, true, _cursor.dx.round(), _cursor.dy.round());
   }
 
   void _handlePanUpdate(DragUpdateDetails details, Size viewport) {
@@ -1289,11 +1355,13 @@ class _SessionPageState extends State<SessionPage> {
   }
 
   Future<void> _openSendTextDialog() async {
+    _cancelControlsHideTimer();
     final text = await showDialog<String>(
       context: context,
       builder: (_) => const _SendTextDialog(),
     );
     if (!mounted) return;
+    _scheduleControlsAutoHide();
     _keyboardFocus.requestFocus();
     if (text == null || text.isEmpty) return;
     await _sendLiteralText(text);
@@ -1331,6 +1399,7 @@ class _SessionPageState extends State<SessionPage> {
   }
 
   Future<void> _openShortcutsSheet() async {
+    _cancelControlsHideTimer();
     await showModalBottomSheet<void>(
       context: context,
       showDragHandle: true,
@@ -1409,9 +1478,11 @@ class _SessionPageState extends State<SessionPage> {
         ),
       ),
     );
+    if (mounted) _scheduleControlsAutoHide();
   }
 
   Future<void> _openToolsSheet() async {
+    _cancelControlsHideTimer();
     await showModalBottomSheet<void>(
       context: context,
       showDragHandle: true,
@@ -1449,7 +1520,8 @@ class _SessionPageState extends State<SessionPage> {
                           showCheckmark: false,
                           onSelected: (_) {
                             Navigator.of(ctx).pop();
-                            unawaited(_setResolution(preset.width, preset.height));
+                            unawaited(
+                                _setResolution(preset.width, preset.height));
                           },
                         ),
                     ],
@@ -1488,8 +1560,8 @@ class _SessionPageState extends State<SessionPage> {
                       ),
                       ButtonSegment(
                         value: true,
-                        icon: Icon(Icons.screen_lock_landscape_rounded,
-                            size: 17),
+                        icon:
+                            Icon(Icons.screen_lock_landscape_rounded, size: 17),
                         label: Text('锁定横屏'),
                       ),
                     ],
@@ -1551,10 +1623,12 @@ class _SessionPageState extends State<SessionPage> {
         },
       ),
     );
+    if (mounted) _scheduleControlsAutoHide();
   }
 
   @override
   void dispose() {
+    _cancelControlsHideTimer();
     _stopPolling();
     _releaseAllModifiers();
     final id = _sessionId;
@@ -1777,6 +1851,14 @@ class _SessionPageState extends State<SessionPage> {
                   color: Colors.white,
                   onPressed: _sendLocalClipboard,
                 ),
+                if (_fullscreen)
+                  IconButton(
+                    key: const Key('session-fullscreen-exit'),
+                    tooltip: '退出全屏',
+                    icon: const Icon(Icons.fullscreen_exit_rounded),
+                    color: Colors.white,
+                    onPressed: _exitFullscreen,
+                  ),
                 IconButton(
                   tooltip: '显示与布局',
                   icon: const Icon(Icons.tune_rounded),
@@ -1898,6 +1980,16 @@ class _SessionPageState extends State<SessionPage> {
             ),
             Expanded(
               child: _dockAction(
+                icon: _fullscreen
+                    ? Icons.fullscreen_exit_rounded
+                    : Icons.fullscreen_rounded,
+                label: _fullscreen ? '退出全屏' : '全屏',
+                active: _fullscreen,
+                onTap: _toggleFullscreen,
+              ),
+            ),
+            Expanded(
+              child: _dockAction(
                 icon: Icons.bolt_rounded,
                 label: '快捷键',
                 onTap: _openShortcutsSheet,
@@ -1962,6 +2054,39 @@ class _SessionPageState extends State<SessionPage> {
     );
   }
 
+  Widget _buildControlsHandle() {
+    return SafeArea(
+      left: false,
+      top: false,
+      child: Padding(
+        padding: const EdgeInsets.only(right: 0),
+        child: Material(
+          color: Colors.black.withValues(alpha: 0.42),
+          borderRadius: const BorderRadius.horizontal(
+            left: Radius.circular(18),
+          ),
+          clipBehavior: Clip.antiAlias,
+          child: Tooltip(
+            message: '显示工具栏',
+            child: InkWell(
+              key: const Key('session-controls-handle'),
+              onTap: _revealControls,
+              child: const SizedBox(
+                width: 32,
+                height: 72,
+                child: Icon(
+                  Icons.chevron_left_rounded,
+                  color: Colors.white70,
+                  size: 20,
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget _buildBottomDock(BuildContext context) {
     return Container(
       decoration: BoxDecoration(
@@ -2007,8 +2132,7 @@ class _SessionPageState extends State<SessionPage> {
         geometry.fromDesktop(cursor.position, desktopWidth, desktopHeight);
     final bitmap = cursor.bitmap;
     if (bitmap != null) {
-      final scale =
-          math.max(math.min(geometry.scaleX, geometry.scaleY), 0.75);
+      final scale = math.max(math.min(geometry.scaleX, geometry.scaleY), 0.75);
       final width = cursor.bitmapWidth * scale;
       final height = cursor.bitmapHeight * scale;
       return Positioned(
@@ -2270,7 +2394,8 @@ class _SessionPageState extends State<SessionPage> {
             onPanUpdate: (details) => _handlePanUpdate(details, viewport),
             onPanEnd: (_) => _handlePanEnd(),
             onPanCancel: _handlePanEnd,
-            onTapUp: (details) => _handleTapAt(0, details.localPosition, viewport),
+            onTapUp: (details) =>
+                _handleTapAt(0, details.localPosition, viewport),
             onSecondaryTapUp: (details) =>
                 _handleTapAt(2, details.localPosition, viewport),
             onLongPressStart: (details) =>
@@ -2285,29 +2410,77 @@ class _SessionPageState extends State<SessionPage> {
   @override
   Widget build(BuildContext context) {
     final snap = _snapshot;
-    return Focus(
-      focusNode: _keyboardFocus,
-      autofocus: true,
-      onKeyEvent: _handleHardwareKeyEvent,
-      child: Scaffold(
-        backgroundColor: Colors.black,
-        body: Stack(
-          fit: StackFit.expand,
-          children: [
-            Positioned.fill(child: _buildRemoteArea(snap)),
-            Positioned(
-              left: 0,
-              right: 0,
-              top: 0,
-              child: _buildTopBar(context),
-            ),
-            Positioned(
-              left: 0,
-              right: 0,
-              bottom: 0,
-              child: _buildBottomDock(context),
-            ),
-          ],
+    final controlsVisible = _controlsVisible;
+    return PopScope(
+      canPop: !_fullscreen,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop && _fullscreen) {
+          _exitFullscreen();
+        }
+      },
+      child: Focus(
+        focusNode: _keyboardFocus,
+        autofocus: true,
+        onKeyEvent: _handleHardwareKeyEvent,
+        child: Scaffold(
+          backgroundColor: Colors.black,
+          body: Stack(
+            fit: StackFit.expand,
+            children: [
+              Positioned.fill(child: _buildRemoteArea(snap)),
+              Positioned(
+                left: 0,
+                right: 0,
+                top: 0,
+                child: IgnorePointer(
+                  ignoring: !controlsVisible,
+                  child: AnimatedSlide(
+                    key: const Key('session-top-bar'),
+                    offset:
+                        controlsVisible ? Offset.zero : const Offset(0, -1.2),
+                    duration: const Duration(milliseconds: 200),
+                    curve: Curves.easeOutCubic,
+                    child: AnimatedOpacity(
+                      opacity: controlsVisible ? 1 : 0,
+                      duration: const Duration(milliseconds: 160),
+                      child: Listener(
+                        onPointerDown: (_) => _handleControlsInteraction(),
+                        child: _buildTopBar(context),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+              Positioned(
+                left: 0,
+                right: 0,
+                bottom: 0,
+                child: IgnorePointer(
+                  ignoring: !controlsVisible,
+                  child: AnimatedSlide(
+                    key: const Key('session-bottom-dock'),
+                    offset:
+                        controlsVisible ? Offset.zero : const Offset(0, 1.2),
+                    duration: const Duration(milliseconds: 200),
+                    curve: Curves.easeOutCubic,
+                    child: AnimatedOpacity(
+                      opacity: controlsVisible ? 1 : 0,
+                      duration: const Duration(milliseconds: 160),
+                      child: Listener(
+                        onPointerDown: (_) => _handleControlsInteraction(),
+                        child: _buildBottomDock(context),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+              if (_fullscreen && !controlsVisible)
+                Align(
+                  alignment: Alignment.centerRight,
+                  child: _buildControlsHandle(),
+                ),
+            ],
+          ),
         ),
       ),
     );

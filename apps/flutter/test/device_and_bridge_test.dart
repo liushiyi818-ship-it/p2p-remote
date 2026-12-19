@@ -150,6 +150,105 @@ void main() {
     expect(player.isClosed, isTrue);
   });
 
+  testWidgets(
+      'SessionPage fullscreen hides toolbars and restores them via handle and exit',
+      (tester) async {
+    final bridge = MockPrFfiBridge();
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Builder(
+          builder: (context) => ElevatedButton(
+            onPressed: () {
+              Navigator.of(context).push(
+                MaterialPageRoute<void>(
+                  builder: (_) => SessionPage(
+                    device: const RemoteDevice(
+                      id: 'fullscreen-rdp',
+                      name: 'Fullscreen RDP',
+                      host: '192.168.1.45',
+                      port: 3389,
+                      protocol: ProtocolKind.rdp,
+                    ),
+                    bridge: bridge,
+                  ),
+                ),
+              );
+            },
+            child: const Text('open-fullscreen-session'),
+          ),
+        ),
+      ),
+    );
+
+    await tester.tap(find.text('open-fullscreen-session'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+    await tester.tap(find.byKey(const Key('session-connect')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.pump();
+    expect(find.text('已连接'), findsOneWidget);
+    expect(find.byKey(const Key('session-controls-handle')), findsNothing);
+
+    await tester.tap(find.text('全屏'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 250));
+    expect(find.byKey(const Key('session-controls-handle')), findsOneWidget);
+    expect(
+      tester
+          .widget<AnimatedSlide>(find.byKey(const Key('session-top-bar')))
+          .offset,
+      isNot(Offset.zero),
+    );
+    expect(
+      tester
+          .widget<AnimatedSlide>(find.byKey(const Key('session-bottom-dock')))
+          .offset,
+      isNot(Offset.zero),
+    );
+
+    await tester.tap(find.byKey(const Key('session-controls-handle')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 250));
+    expect(find.byKey(const Key('session-controls-handle')), findsNothing);
+    expect(
+      tester
+          .widget<AnimatedSlide>(find.byKey(const Key('session-top-bar')))
+          .offset,
+      Offset.zero,
+    );
+    expect(find.byKey(const Key('session-fullscreen-exit')), findsOneWidget);
+
+    await tester.pump(const Duration(seconds: 4, milliseconds: 100));
+    await tester.pump(const Duration(milliseconds: 250));
+    expect(find.byKey(const Key('session-controls-handle')), findsOneWidget);
+
+    await tester.tap(find.byKey(const Key('session-controls-handle')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 250));
+    await tester.tap(find.byKey(const Key('session-fullscreen-exit')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 250));
+    expect(find.byKey(const Key('session-controls-handle')), findsNothing);
+    expect(
+      tester
+          .widget<AnimatedSlide>(find.byKey(const Key('session-top-bar')))
+          .offset,
+      Offset.zero,
+    );
+    expect(
+      tester
+          .widget<AnimatedSlide>(find.byKey(const Key('session-bottom-dock')))
+          .offset,
+      Offset.zero,
+    );
+    expect(find.text('全屏'), findsOneWidget);
+
+    await tester
+        .pumpWidget(MaterialApp(key: UniqueKey(), home: const SizedBox()));
+    await tester.pump();
+  });
+
   test('keysym helpers map physical keys and literal text', () {
     expect(keysymForLogicalKey(LogicalKeyboardKey.arrowLeft), 0xFF51);
     expect(keysymForLogicalKey(LogicalKeyboardKey.controlLeft), 0xFFE3);
