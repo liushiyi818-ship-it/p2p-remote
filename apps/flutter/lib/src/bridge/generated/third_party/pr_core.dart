@@ -106,6 +106,27 @@ sealed class SessionEvent with _$SessionEvent {
     required int height,
     required Uint8List rgba,
   }) = SessionEvent_FramePatch;
+
+  /// 服务端恢复系统默认指针（标准箭头）。
+  const factory SessionEvent.pointerDefault() = SessionEvent_PointerDefault;
+
+  /// 服务端隐藏指针。
+  const factory SessionEvent.pointerHidden() = SessionEvent_PointerHidden;
+
+  /// 服务端设置指针位置（桌面像素坐标）。
+  const factory SessionEvent.pointerPosition({
+    required int x,
+    required int y,
+  }) = SessionEvent_PointerPosition;
+
+  /// 服务端下发的指针位图（非预乘 RGBA8，按行紧密排列）。
+  const factory SessionEvent.pointerBitmap({
+    required int width,
+    required int height,
+    required int hotspotX,
+    required int hotspotY,
+    required Uint8List rgba,
+  }) = SessionEvent_PointerBitmap;
 }
 
 /// 目标平台支持的视频编码格式（Android/AMD 优先 H.264 4:2:0）。

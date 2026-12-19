@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import 'src/bridge/frb_pr_ffi_bridge.dart';
 import 'src/bridge/pr_ffi_api.dart';
+import 'src/ui/app_theme.dart';
 import 'src/ui/device_list_page.dart';
 
 Future<void> main() async {
@@ -24,10 +25,8 @@ class P2pRemoteApp extends StatelessWidget {
   Widget build(BuildContext context) {
     return MaterialApp(
       title: 'p2p-remote',
-      theme: ThemeData(
-        colorSchemeSeed: Colors.blue,
-        useMaterial3: true,
-      ),
+      debugShowCheckedModeBanner: false,
+      theme: buildAppTheme(),
       home: DeviceListPage(bridge: bridge),
     );
   }
@@ -42,10 +41,8 @@ class BridgeInitErrorApp extends StatelessWidget {
   Widget build(BuildContext context) {
     return MaterialApp(
       title: 'p2p-remote',
-      theme: ThemeData(
-        colorSchemeSeed: Colors.blue,
-        useMaterial3: true,
-      ),
+      debugShowCheckedModeBanner: false,
+      theme: buildAppTheme(),
       home: Scaffold(
         body: Center(
           child: Padding(

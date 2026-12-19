@@ -26,13 +26,16 @@ use ironrdp::connector::{
 };
 use ironrdp::core::{decode, encode_vec, MonotonicInstant, WriteBuf};
 use ironrdp::displaycontrol::client::DisplayControlClient;
+use ironrdp::displaycontrol::pdu::{DisplayControlMonitorLayout, MonitorLayoutEntry};
 use ironrdp::dvc::DrdynvcClient;
 use ironrdp::graphics::image_processing::PixelFormat;
 use ironrdp::input::{
     Database as InputDatabase, MouseButton as RdpMouseButton, MousePosition,
     Operation as InputOperation, Scancode, WheelRotations,
 };
-use ironrdp::pdu::gcc::{ConnectionType, KeyboardType, RdpVersion};
+use ironrdp::pdu::gcc::{
+    ClientMonitorData, ConnectionType, KeyboardType, Monitor, MonitorFlags, RdpVersion,
+};
 use ironrdp::pdu::geometry::InclusiveRectangle;
 use ironrdp::pdu::input::fast_path::FastPathInputEvent;
 use ironrdp::pdu::nego::{ConnectionConfirm, ConnectionRequest, RequestFlags, SecurityProtocol};
@@ -58,7 +61,7 @@ use ironrdp::session::image::DecodedImage;
 use ironrdp::session::{ActiveStage, ActiveStageBuilder, ActiveStageOutput};
 use ironrdp_egfx::client::{GraphicsPipelineClient, GraphicsPipelineHandler};
 use ironrdp_egfx::decode::H264Decoder;
-use ironrdp_tls::{CertificateValidationCallback, TlsStream};
+use ironrdp_tls::{CertificateValidation, CertificateValidationCallback, TlsStream};
 use ironrdp_tokio::{FramedWrite, TokioFramed};
 use pr_core::{CoreError, InputEvent, Result, VideoCodec};
 use serde::{Deserialize, Serialize};
@@ -203,29 +206,25 @@ async fn probe_rdp_server_certificate_inner(host: &str, port: u16) -> Result<Rdp
     let _ = stream.set_nodelay(true);
     exchange_connection_request(&mut stream, &cfg).await?;
 
-    let captured: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
-    let captured_cb = Arc::clone(&captured);
-    let callback: CertificateValidationCallback = Arc::new(move |leaf, _endpoint, _reason| {
-        if let Ok(mut guard) = captured_cb.lock() {
-            *guard = Some(leaf.to_vec());
-        }
-        true
-    });
-    let (tls_stream, _server_public_key) =
-        ironrdp_tls::upgrade_with_certificate_validation_callback(stream, host, callback)
-            .await
-            .map_err(|err| {
-                CoreError::Protocol(format!(
-                    "RDP TLS certificate probe to {host}:{port} failed: {err}"
-                ))
-            })?;
+    // 探测只读取服务端叶子证书，不发送任何 RDP 数据或凭据；
+    // 部分平台（如 Android）没有可供 rustls 读取的系统根证书，因此不能依赖严格校验路径。
+    let (tls_stream, _server_public_key) = ironrdp_tls::upgrade_with_certificate_validation(
+        stream,
+        host,
+        CertificateValidation::DangerouslyAcceptInvalidCertificate,
+    )
+    .await
+    .map_err(|err| {
+        CoreError::Protocol(format!(
+            "RDP TLS certificate probe to {host}:{port} failed: {err}"
+        ))
+    })?;
     let der = tls_stream
         .get_ref()
         .1
         .peer_certificates()
         .and_then(|certs| certs.first())
         .map(|cert| cert.as_ref().to_vec())
-        .or_else(|| captured.lock().ok().and_then(|guard| guard.clone()))
         .ok_or_else(|| CoreError::Protocol("RDP TLS server certificate missing".into()))?;
     let identity = RdpCertificateIdentity {
         sha256: to_hex(&Sha256::digest(&der)),
@@ -298,7 +297,7 @@ pub enum RdpSessionEvent {
         height: u16,
         hotspot_x: u16,
         hotspot_y: u16,
-        /// 预乘 alpha 的 RGBA 指针位图。
+        /// 非预乘 alpha 的 RGBA 指针位图（Accelerated 目标）。
         rgba: Vec<u8>,
     },
     LogonComplete,
@@ -1711,7 +1710,12 @@ impl RdpSession {
         }
         let frame = {
             let stage = self.active_stage.as_mut().expect("checked active stage");
-            match stage.encode_resize(u32::from(width), u32::from(height), None, None) {
+            let encoded = if let Some(layout) = display_control_layout(width, height) {
+                stage.encode_monitor_layout(&layout)
+            } else {
+                stage.encode_resize(u32::from(width), u32::from(height), None, None)
+            };
+            match encoded {
                 Some(Ok(frame)) => frame,
                 Some(Err(err)) => {
                     return Err(CoreError::Protocol(format!(
@@ -2018,7 +2022,7 @@ impl RdpSession {
                 width: self.config.width,
                 height: self.config.height,
             },
-            monitor_layout: None,
+            monitor_layout: client_monitor_layout(self.config.width, self.config.height),
             desktop_scale_factor: 0,
             desktop_physical_size: None,
             desktop_orientation: None,
@@ -2066,6 +2070,58 @@ impl RdpSession {
             rdp_version: RdpVersion::V5_PLUS,
         }
     }
+}
+
+/// 双屏分辨率预设的每块显示器 `(left, top, width, height)`：
+/// - `3840×1080`：左右并排两块 1920×1080
+/// - `1920×2160`：上下堆叠两块 1920×1080
+/// - `4480×1440`：左 2560×1440 + 右 1920×1080（顶部对齐）
+fn dual_monitor_spec(width: u16, height: u16) -> Option<[(i32, i32, u32, u32); 2]> {
+    match (width, height) {
+        (3840, 1080) => Some([(0, 0, 1920, 1080), (1920, 0, 1920, 1080)]),
+        (1920, 2160) => Some([(0, 0, 1920, 1080), (0, 1080, 1920, 1080)]),
+        (4480, 1440) => Some([(0, 0, 2560, 1440), (2560, 0, 1920, 1080)]),
+        _ => None,
+    }
+}
+
+/// 构造 Display Control（MS-RDPEDISP）双屏布局，用于运行时切换为双显示器桌面。
+fn display_control_layout(width: u16, height: u16) -> Option<DisplayControlMonitorLayout> {
+    let [(left, top, primary_width, primary_height), (second_left, second_top, second_width, second_height)] =
+        dual_monitor_spec(width, height)?;
+    let primary = MonitorLayoutEntry::new_primary(primary_width, primary_height)
+        .ok()?
+        .with_position(left, top)
+        .ok()?;
+    let secondary = MonitorLayoutEntry::new_secondary(second_width, second_height)
+        .ok()?
+        .with_position(second_left, second_top)
+        .ok()?;
+    DisplayControlMonitorLayout::new(&[primary, secondary]).ok()
+}
+
+/// 构造 GCC Client Monitor Data（TS_UD_CS_MONITOR），让初始连接即按双屏布局建立会话。
+fn client_monitor_layout(width: u16, height: u16) -> Option<ClientMonitorData> {
+    let [(left, top, primary_width, primary_height), (second_left, second_top, second_width, second_height)] =
+        dual_monitor_spec(width, height)?;
+    Some(ClientMonitorData {
+        monitors: vec![
+            Monitor {
+                left,
+                top,
+                right: left + i32::try_from(primary_width).ok()? - 1,
+                bottom: top + i32::try_from(primary_height).ok()? - 1,
+                flags: MonitorFlags::PRIMARY,
+            },
+            Monitor {
+                left: second_left,
+                top: second_top,
+                right: second_left + i32::try_from(second_width).ok()? - 1,
+                bottom: second_top + i32::try_from(second_height).ok()? - 1,
+                flags: MonitorFlags::empty(),
+            },
+        ],
+    })
 }
 
 fn monotonic_now() -> MonotonicInstant {
@@ -2388,7 +2444,13 @@ fn logon_error_reason(info: &LogonErrorsInfo) -> Option<RdpEndReason> {
 }
 
 fn rdp_error(stage: &str, err: &ironrdp::connector::ConnectorError) -> CoreError {
-    let message = format!("RDP {stage} failed: {err}");
+    use std::error::Error as _;
+    let mut message = format!("RDP {stage} failed: {err}");
+    let mut source = err.source();
+    while let Some(cause) = source {
+        message.push_str(&format!(": {cause}"));
+        source = cause.source();
+    }
     use ironrdp::connector::ConnectorErrorKind;
     match err.kind() {
         ConnectorErrorKind::AccessDenied
@@ -2436,10 +2498,14 @@ async fn upgrade_rdp_tls(
     } else {
         // 自签名/局域网证书在系统校验失败时先放行握手，随后在本函数内强制比对指纹；
         // 未通过前不会向服务端发送任何 RDP 数据或凭据。
-        let callback: CertificateValidationCallback = Arc::new(|_leaf, _endpoint, _reason| true);
-        ironrdp_tls::upgrade_with_certificate_validation_callback(stream, host, callback)
-            .await
-            .map_err(|e| CoreError::Protocol(format!("RDP TLS upgrade to {host} failed: {e}")))?
+        // 直接接受无效证书，不依赖平台根证书库（Android 上根库存可能为空）。
+        ironrdp_tls::upgrade_with_certificate_validation(
+            stream,
+            host,
+            CertificateValidation::DangerouslyAcceptInvalidCertificate,
+        )
+        .await
+        .map_err(|e| CoreError::Protocol(format!("RDP TLS upgrade to {host} failed: {e}")))?
     };
 
     let server_public_key = ironrdp_tls::extract_tls_server_public_key(&cert)
@@ -2897,5 +2963,55 @@ mod tests {
             reason(LogonErrorNotificationType::NtStatus(0xC000_006D), warning()),
             None
         );
+    }
+
+    #[test]
+    fn dual_monitor_presets_build_gcc_and_display_control_layouts() {
+        assert!(dual_monitor_spec(1920, 1080).is_none());
+        assert!(display_control_layout(1920, 1080).is_none());
+        assert!(client_monitor_layout(2560, 1440).is_none());
+
+        let side_by_side = client_monitor_layout(3840, 1080).expect("side-by-side preset");
+        assert_eq!(side_by_side.monitors.len(), 2);
+        assert_eq!(side_by_side.monitors[0].flags, MonitorFlags::PRIMARY);
+        assert_eq!(
+            (
+                side_by_side.monitors[0].left,
+                side_by_side.monitors[0].right,
+                side_by_side.monitors[1].left,
+                side_by_side.monitors[1].right
+            ),
+            (0, 1919, 1920, 3839)
+        );
+        let stacked = client_monitor_layout(1920, 2160).expect("stacked preset");
+        assert_eq!(
+            (
+                stacked.monitors[0].bottom,
+                stacked.monitors[1].top,
+                stacked.monitors[1].bottom
+            ),
+            (1079, 1080, 2159)
+        );
+
+        let layout = display_control_layout(3840, 1080).expect("side-by-side disp layout");
+        assert_eq!(layout.monitors().len(), 2);
+        assert_eq!(layout.desktop_size(), (3840, 1080));
+        let stacked_layout = display_control_layout(1920, 2160).expect("stacked disp layout");
+        assert_eq!(stacked_layout.desktop_size(), (1920, 2160));
+
+        let mixed = client_monitor_layout(4480, 1440).expect("2560x1440 + 1920x1080 preset");
+        assert_eq!(
+            (
+                mixed.monitors[0].right,
+                mixed.monitors[0].bottom,
+                mixed.monitors[1].left,
+                mixed.monitors[1].right,
+                mixed.monitors[1].bottom
+            ),
+            (2559, 1439, 2560, 4479, 1079)
+        );
+        let mixed_disp = display_control_layout(4480, 1440).expect("mixed disp layout");
+        assert_eq!(mixed_disp.monitors().len(), 2);
+        assert_eq!(mixed_disp.desktop_size(), (4480, 1440));
     }
 }

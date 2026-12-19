@@ -1832,6 +1832,25 @@ const _: fn() = || {
             let _: u32 = height;
             let _: Vec<u8> = rgba;
         }
+        pr_core::SessionEvent::PointerDefault => {}
+        pr_core::SessionEvent::PointerHidden => {}
+        pr_core::SessionEvent::PointerPosition { x, y } => {
+            let _: u16 = x;
+            let _: u16 = y;
+        }
+        pr_core::SessionEvent::PointerBitmap {
+            width,
+            height,
+            hotspot_x,
+            hotspot_y,
+            rgba,
+        } => {
+            let _: u16 = width;
+            let _: u16 = height;
+            let _: u16 = hotspot_x;
+            let _: u16 = hotspot_y;
+            let _: Vec<u8> = rgba;
+        }
     }
 };
 
@@ -2651,6 +2670,31 @@ impl SseDecode for pr_core::SessionEvent {
                     rgba: var_rgba,
                 };
             }
+            12 => {
+                return pr_core::SessionEvent::PointerDefault;
+            }
+            13 => {
+                return pr_core::SessionEvent::PointerHidden;
+            }
+            14 => {
+                let mut var_x = <u16>::sse_decode(deserializer);
+                let mut var_y = <u16>::sse_decode(deserializer);
+                return pr_core::SessionEvent::PointerPosition { x: var_x, y: var_y };
+            }
+            15 => {
+                let mut var_width = <u16>::sse_decode(deserializer);
+                let mut var_height = <u16>::sse_decode(deserializer);
+                let mut var_hotspotX = <u16>::sse_decode(deserializer);
+                let mut var_hotspotY = <u16>::sse_decode(deserializer);
+                let mut var_rgba = <Vec<u8>>::sse_decode(deserializer);
+                return pr_core::SessionEvent::PointerBitmap {
+                    width: var_width,
+                    height: var_height,
+                    hotspot_x: var_hotspotX,
+                    hotspot_y: var_hotspotY,
+                    rgba: var_rgba,
+                };
+            }
             _ => {
                 unimplemented!("");
             }
@@ -3327,6 +3371,29 @@ impl flutter_rust_bridge::IntoDart for FrbWrapper<pr_core::SessionEvent> {
                 y.into_into_dart().into_dart(),
                 width.into_into_dart().into_dart(),
                 height.into_into_dart().into_dart(),
+                rgba.into_into_dart().into_dart(),
+            ]
+            .into_dart(),
+            pr_core::SessionEvent::PointerDefault => [12.into_dart()].into_dart(),
+            pr_core::SessionEvent::PointerHidden => [13.into_dart()].into_dart(),
+            pr_core::SessionEvent::PointerPosition { x, y } => [
+                14.into_dart(),
+                x.into_into_dart().into_dart(),
+                y.into_into_dart().into_dart(),
+            ]
+            .into_dart(),
+            pr_core::SessionEvent::PointerBitmap {
+                width,
+                height,
+                hotspot_x,
+                hotspot_y,
+                rgba,
+            } => [
+                15.into_dart(),
+                width.into_into_dart().into_dart(),
+                height.into_into_dart().into_dart(),
+                hotspot_x.into_into_dart().into_dart(),
+                hotspot_y.into_into_dart().into_dart(),
                 rgba.into_into_dart().into_dart(),
             ]
             .into_dart(),
@@ -4019,6 +4086,31 @@ impl SseEncode for pr_core::SessionEvent {
                 <u32>::sse_encode(y, serializer);
                 <u32>::sse_encode(width, serializer);
                 <u32>::sse_encode(height, serializer);
+                <Vec<u8>>::sse_encode(rgba, serializer);
+            }
+            pr_core::SessionEvent::PointerDefault => {
+                <i32>::sse_encode(12, serializer);
+            }
+            pr_core::SessionEvent::PointerHidden => {
+                <i32>::sse_encode(13, serializer);
+            }
+            pr_core::SessionEvent::PointerPosition { x, y } => {
+                <i32>::sse_encode(14, serializer);
+                <u16>::sse_encode(x, serializer);
+                <u16>::sse_encode(y, serializer);
+            }
+            pr_core::SessionEvent::PointerBitmap {
+                width,
+                height,
+                hotspot_x,
+                hotspot_y,
+                rgba,
+            } => {
+                <i32>::sse_encode(15, serializer);
+                <u16>::sse_encode(width, serializer);
+                <u16>::sse_encode(height, serializer);
+                <u16>::sse_encode(hotspot_x, serializer);
+                <u16>::sse_encode(hotspot_y, serializer);
                 <Vec<u8>>::sse_encode(rgba, serializer);
             }
             _ => {
@@ -4780,6 +4872,25 @@ mod io {
                         y: ans.y.cst_decode(),
                         width: ans.width.cst_decode(),
                         height: ans.height.cst_decode(),
+                        rgba: ans.rgba.cst_decode(),
+                    }
+                }
+                12 => pr_core::SessionEvent::PointerDefault,
+                13 => pr_core::SessionEvent::PointerHidden,
+                14 => {
+                    let ans = unsafe { self.kind.PointerPosition };
+                    pr_core::SessionEvent::PointerPosition {
+                        x: ans.x.cst_decode(),
+                        y: ans.y.cst_decode(),
+                    }
+                }
+                15 => {
+                    let ans = unsafe { self.kind.PointerBitmap };
+                    pr_core::SessionEvent::PointerBitmap {
+                        width: ans.width.cst_decode(),
+                        height: ans.height.cst_decode(),
+                        hotspot_x: ans.hotspot_x.cst_decode(),
+                        hotspot_y: ans.hotspot_y.cst_decode(),
                         rgba: ans.rgba.cst_decode(),
                     }
                 }
@@ -6119,6 +6230,8 @@ mod io {
         AudioPitch: wire_cst_SessionEvent_AudioPitch,
         Frame: wire_cst_SessionEvent_Frame,
         FramePatch: wire_cst_SessionEvent_FramePatch,
+        PointerPosition: wire_cst_SessionEvent_PointerPosition,
+        PointerBitmap: wire_cst_SessionEvent_PointerBitmap,
         nil__: (),
     }
     #[repr(C)]
@@ -6176,6 +6289,21 @@ mod io {
         y: u32,
         width: u32,
         height: u32,
+        rgba: *mut wire_cst_list_prim_u_8_strict,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct wire_cst_SessionEvent_PointerPosition {
+        x: u16,
+        y: u16,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct wire_cst_SessionEvent_PointerBitmap {
+        width: u16,
+        height: u16,
+        hotspot_x: u16,
+        hotspot_y: u16,
         rgba: *mut wire_cst_list_prim_u_8_strict,
     }
     #[repr(C)]
@@ -6667,6 +6795,19 @@ mod web {
                     y: self_.get(2).cst_decode(),
                     width: self_.get(3).cst_decode(),
                     height: self_.get(4).cst_decode(),
+                    rgba: self_.get(5).cst_decode(),
+                },
+                12 => pr_core::SessionEvent::PointerDefault,
+                13 => pr_core::SessionEvent::PointerHidden,
+                14 => pr_core::SessionEvent::PointerPosition {
+                    x: self_.get(1).cst_decode(),
+                    y: self_.get(2).cst_decode(),
+                },
+                15 => pr_core::SessionEvent::PointerBitmap {
+                    width: self_.get(1).cst_decode(),
+                    height: self_.get(2).cst_decode(),
+                    hotspot_x: self_.get(3).cst_decode(),
+                    hotspot_y: self_.get(4).cst_decode(),
                     rgba: self_.get(5).cst_decode(),
                 },
                 _ => unreachable!(),

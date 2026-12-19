@@ -129,4 +129,21 @@ pub enum SessionEvent {
         height: u32,
         rgba: Vec<u8>,
     },
+    /// 服务端恢复系统默认指针（标准箭头）。
+    PointerDefault,
+    /// 服务端隐藏指针。
+    PointerHidden,
+    /// 服务端设置指针位置（桌面像素坐标）。
+    PointerPosition {
+        x: u16,
+        y: u16,
+    },
+    /// 服务端下发的指针位图（非预乘 RGBA8，按行紧密排列）。
+    PointerBitmap {
+        width: u16,
+        height: u16,
+        hotspot_x: u16,
+        hotspot_y: u16,
+        rgba: Vec<u8>,
+    },
 }

@@ -1212,6 +1212,36 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
       wireObj.kind.FramePatch.rgba = pre_rgba;
       return;
     }
+    if (apiObj is SessionEvent_PointerDefault) {
+      wireObj.tag = 12;
+      return;
+    }
+    if (apiObj is SessionEvent_PointerHidden) {
+      wireObj.tag = 13;
+      return;
+    }
+    if (apiObj is SessionEvent_PointerPosition) {
+      var pre_x = cst_encode_u_16(apiObj.x);
+      var pre_y = cst_encode_u_16(apiObj.y);
+      wireObj.tag = 14;
+      wireObj.kind.PointerPosition.x = pre_x;
+      wireObj.kind.PointerPosition.y = pre_y;
+      return;
+    }
+    if (apiObj is SessionEvent_PointerBitmap) {
+      var pre_width = cst_encode_u_16(apiObj.width);
+      var pre_height = cst_encode_u_16(apiObj.height);
+      var pre_hotspot_x = cst_encode_u_16(apiObj.hotspotX);
+      var pre_hotspot_y = cst_encode_u_16(apiObj.hotspotY);
+      var pre_rgba = cst_encode_list_prim_u_8_strict(apiObj.rgba);
+      wireObj.tag = 15;
+      wireObj.kind.PointerBitmap.width = pre_width;
+      wireObj.kind.PointerBitmap.height = pre_height;
+      wireObj.kind.PointerBitmap.hotspot_x = pre_hotspot_x;
+      wireObj.kind.PointerBitmap.hotspot_y = pre_hotspot_y;
+      wireObj.kind.PointerBitmap.rgba = pre_rgba;
+      return;
+    }
   }
 
   @protected
@@ -3521,6 +3551,30 @@ final class wire_cst_SessionEvent_FramePatch extends ffi.Struct {
   external ffi.Pointer<wire_cst_list_prim_u_8_strict> rgba;
 }
 
+final class wire_cst_SessionEvent_PointerPosition extends ffi.Struct {
+  @ffi.Uint16()
+  external int x;
+
+  @ffi.Uint16()
+  external int y;
+}
+
+final class wire_cst_SessionEvent_PointerBitmap extends ffi.Struct {
+  @ffi.Uint16()
+  external int width;
+
+  @ffi.Uint16()
+  external int height;
+
+  @ffi.Uint16()
+  external int hotspot_x;
+
+  @ffi.Uint16()
+  external int hotspot_y;
+
+  external ffi.Pointer<wire_cst_list_prim_u_8_strict> rgba;
+}
+
 final class SessionEventKind extends ffi.Union {
   external wire_cst_SessionEvent_Connected Connected;
 
@@ -3539,6 +3593,10 @@ final class SessionEventKind extends ffi.Union {
   external wire_cst_SessionEvent_Frame Frame;
 
   external wire_cst_SessionEvent_FramePatch FramePatch;
+
+  external wire_cst_SessionEvent_PointerPosition PointerPosition;
+
+  external wire_cst_SessionEvent_PointerBitmap PointerBitmap;
 }
 
 final class wire_cst_session_event extends ffi.Struct {

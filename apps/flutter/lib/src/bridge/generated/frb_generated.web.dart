@@ -1019,6 +1019,25 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
         cst_encode_list_prim_u_8_strict(raw.rgba)
       ].jsify()!;
     }
+    if (raw is SessionEvent_PointerDefault) {
+      return [12].jsify()!;
+    }
+    if (raw is SessionEvent_PointerHidden) {
+      return [13].jsify()!;
+    }
+    if (raw is SessionEvent_PointerPosition) {
+      return [14, cst_encode_u_16(raw.x), cst_encode_u_16(raw.y)].jsify()!;
+    }
+    if (raw is SessionEvent_PointerBitmap) {
+      return [
+        15,
+        cst_encode_u_16(raw.width),
+        cst_encode_u_16(raw.height),
+        cst_encode_u_16(raw.hotspotX),
+        cst_encode_u_16(raw.hotspotY),
+        cst_encode_list_prim_u_8_strict(raw.rgba)
+      ].jsify()!;
+    }
 
     throw Exception('unreachable');
   }

@@ -156,6 +156,41 @@ final class SessionFramePatch extends SessionEvent {
   final Uint8List rgba;
 }
 
+/// 服务端恢复系统默认指针（标准箭头）。
+final class SessionPointerDefault extends SessionEvent {
+  const SessionPointerDefault();
+}
+
+/// 服务端隐藏指针。
+final class SessionPointerHidden extends SessionEvent {
+  const SessionPointerHidden();
+}
+
+/// 服务端设置指针位置（桌面像素坐标）。
+final class SessionPointerPosition extends SessionEvent {
+  const SessionPointerPosition({required this.x, required this.y});
+
+  final int x;
+  final int y;
+}
+
+/// 服务端下发的指针位图（非预乘 RGBA8，按行紧密排列）。
+final class SessionPointerBitmap extends SessionEvent {
+  const SessionPointerBitmap({
+    required this.width,
+    required this.height,
+    required this.hotspotX,
+    required this.hotspotY,
+    required this.rgba,
+  });
+
+  final int width;
+  final int height;
+  final int hotspotX;
+  final int hotspotY;
+  final Uint8List rgba;
+}
+
 /// 将增量区域 [patch] 合并进 `bufferWidth x bufferHeight` 的 RGBA8 帧缓冲。
 /// 区域越界或数据长度不匹配时返回 `false` 且不修改 [buffer]。
 bool applyFramePatch(

@@ -228,6 +228,19 @@ typedef struct wire_cst_SessionEvent_FramePatch {
   struct wire_cst_list_prim_u_8_strict *rgba;
 } wire_cst_SessionEvent_FramePatch;
 
+typedef struct wire_cst_SessionEvent_PointerPosition {
+  uint16_t x;
+  uint16_t y;
+} wire_cst_SessionEvent_PointerPosition;
+
+typedef struct wire_cst_SessionEvent_PointerBitmap {
+  uint16_t width;
+  uint16_t height;
+  uint16_t hotspot_x;
+  uint16_t hotspot_y;
+  struct wire_cst_list_prim_u_8_strict *rgba;
+} wire_cst_SessionEvent_PointerBitmap;
+
 typedef union SessionEventKind {
   struct wire_cst_SessionEvent_Connected Connected;
   struct wire_cst_SessionEvent_Disconnected Disconnected;
@@ -238,6 +251,8 @@ typedef union SessionEventKind {
   struct wire_cst_SessionEvent_AudioPitch AudioPitch;
   struct wire_cst_SessionEvent_Frame Frame;
   struct wire_cst_SessionEvent_FramePatch FramePatch;
+  struct wire_cst_SessionEvent_PointerPosition PointerPosition;
+  struct wire_cst_SessionEvent_PointerBitmap PointerBitmap;
 } SessionEventKind;
 
 typedef struct wire_cst_session_event {

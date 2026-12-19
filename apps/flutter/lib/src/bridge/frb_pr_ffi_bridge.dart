@@ -283,6 +283,24 @@ class FrbPrFfiBridge implements PrFfiBridge {
             height: height,
             rgba: rgba,
           ),
+        frb_core.SessionEvent_PointerDefault() => const SessionPointerDefault(),
+        frb_core.SessionEvent_PointerHidden() => const SessionPointerHidden(),
+        frb_core.SessionEvent_PointerPosition(:final x, :final y) =>
+          SessionPointerPosition(x: x, y: y),
+        frb_core.SessionEvent_PointerBitmap(
+          :final width,
+          :final height,
+          :final hotspotX,
+          :final hotspotY,
+          :final rgba
+        ) =>
+          SessionPointerBitmap(
+            width: width,
+            height: height,
+            hotspotX: hotspotX,
+            hotspotY: hotspotY,
+            rgba: rgba,
+          ),
       };
 
   @override
@@ -483,7 +501,7 @@ class _FrbAudioPlayerHandle implements AudioPlayerHandle {
         sampleRate: sampleRate,
         channels: channels,
         timestamp: timestamp,
-        pcm: List<int>.of(pcm),
+        pcm: pcm,
       );
 
   @override

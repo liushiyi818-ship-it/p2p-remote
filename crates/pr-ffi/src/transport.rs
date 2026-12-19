@@ -22,7 +22,8 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use crate::{FfiConnectConfig, ManagerState};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
-const FRAME_INTERVAL: Duration = Duration::from_millis(33);
+/// 帧发布节拍：约 60Hz，与安卓屏幕刷新对齐，避免和 UI 轮询错拍产生周期性掉帧。
+const FRAME_INTERVAL: Duration = Duration::from_millis(16);
 
 #[flutter_rust_bridge::frb(ignore)]
 pub(crate) enum SessionCommand {
@@ -83,6 +84,20 @@ impl FrameEmitter {
         height: u16,
         rgba: &[u8],
     ) {
+        self.emit_within(inner, id, width, height, rgba, None);
+    }
+
+    /// `bounds` 为本次允许扫描的脏矩形 `(min_x, min_y, max_x, max_y)`（右/下为开区间），
+    /// `None` 表示扫描整帧。仅用于缩小差分范围，帧缓冲内容仍以实际像素比较为准。
+    fn emit_within(
+        &mut self,
+        inner: &Arc<Mutex<ManagerState>>,
+        id: u64,
+        width: u16,
+        height: u16,
+        rgba: &[u8],
+        bounds: Option<(usize, usize, usize, usize)>,
+    ) {
         let expected = usize::from(width)
             .checked_mul(usize::from(height))
             .and_then(|pixels| pixels.checked_mul(4));
@@ -103,7 +118,7 @@ impl FrameEmitter {
             return;
         }
         let previous = self.previous.as_ref().expect("dimensions checked");
-        let Some(rect) = diff_patch_rect(&previous.rgba, rgba, width, height) else {
+        let Some(rect) = diff_patch_rect(&previous.rgba, rgba, width, height, bounds) else {
             return;
         };
         let patch = extract_patch(rgba, width, rect);
@@ -198,6 +213,7 @@ fn diff_patch_rect(
     current: &[u8],
     width: u16,
     height: u16,
+    bounds: Option<(usize, usize, usize, usize)>,
 ) -> Option<(usize, usize, usize, usize)> {
     let width = usize::from(width);
     let height = usize::from(height);
@@ -205,24 +221,33 @@ fn diff_patch_rect(
     if previous.len() != row_bytes * height || current.len() != row_bytes * height {
         return None;
     }
+    let (scan_x0, scan_y0, scan_x1, scan_y1) = match bounds {
+        Some((x0, y0, x1, y1)) => (x0.min(width), y0.min(height), x1.min(width), y1.min(height)),
+        None => (0, 0, width, height),
+    };
+    if scan_x0 >= scan_x1 || scan_y0 >= scan_y1 {
+        return None;
+    }
     let mut min_x = width;
     let mut max_x = 0;
     let mut min_y = height;
     let mut max_y = 0;
-    for y in 0..height {
+    for y in scan_y0..scan_y1 {
         let start = y * row_bytes;
         let prev_row = &previous[start..start + row_bytes];
         let cur_row = &current[start..start + row_bytes];
-        if prev_row == cur_row {
+        let x_start = scan_x0 * 4;
+        let x_end = scan_x1 * 4;
+        if prev_row[x_start..x_end] == cur_row[x_start..x_end] {
             continue;
         }
-        let mut first_x = 0;
-        while first_x < width
+        let mut first_x = scan_x0;
+        while first_x < scan_x1
             && prev_row[first_x * 4..first_x * 4 + 4] == cur_row[first_x * 4..first_x * 4 + 4]
         {
             first_x += 1;
         }
-        let mut last_x = width;
+        let mut last_x = scan_x1;
         while last_x > first_x
             && prev_row[(last_x - 1) * 4..last_x * 4] == cur_row[(last_x - 1) * 4..last_x * 4]
         {
@@ -563,6 +588,8 @@ async fn run_rdp(
     }
 
     let mut frame_dirty = false;
+    // 自上次发布以来 GraphicsUpdate 区域的并集（右/下为开区间）；None 表示需要整帧扫描。
+    let mut dirty_bounds: Option<(usize, usize, usize, usize)> = None;
     let mut frame_emitter = FrameEmitter::default();
     let mut frame_tick = tokio::time::interval(FRAME_INTERVAL);
     frame_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -570,7 +597,6 @@ async fn run_rdp(
 
     loop {
         tokio::select! {
-            biased;
             result = session.next_events() => {
                 match result {
                     Ok(events) => {
@@ -583,9 +609,27 @@ async fn run_rdp(
                                 RdpSessionEvent::DesktopResized { width, height } => {
                                     update_desktop_size(&inner, id, width, height);
                                     frame_dirty = true;
+                                    dirty_bounds = None;
                                 }
-                                RdpSessionEvent::GraphicsUpdate { .. }
-                                | RdpSessionEvent::EgfxFrameComplete { .. } => {
+                                RdpSessionEvent::GraphicsUpdate { region } => {
+                                    frame_dirty = true;
+                                    let rect = (
+                                        usize::from(region.left),
+                                        usize::from(region.top),
+                                        usize::from(region.right) + 1,
+                                        usize::from(region.bottom) + 1,
+                                    );
+                                    dirty_bounds = Some(match dirty_bounds {
+                                        Some(prev) => (
+                                            prev.0.min(rect.0),
+                                            prev.1.min(rect.1),
+                                            prev.2.max(rect.2),
+                                            prev.3.max(rect.3),
+                                        ),
+                                        None => rect,
+                                    });
+                                }
+                                RdpSessionEvent::EgfxFrameComplete { .. } => {
                                     frame_dirty = true;
                                 }
                                 RdpSessionEvent::AudioPcm {
@@ -616,6 +660,38 @@ async fn run_rdp(
                                 RdpSessionEvent::AudioClose => {
                                     push_event(&inner, id, SessionEvent::AudioClose);
                                 }
+                                RdpSessionEvent::PointerDefault => {
+                                    push_event(&inner, id, SessionEvent::PointerDefault);
+                                }
+                                RdpSessionEvent::PointerHidden => {
+                                    push_event(&inner, id, SessionEvent::PointerHidden);
+                                }
+                                RdpSessionEvent::PointerPosition { x, y } => {
+                                    push_event(
+                                        &inner,
+                                        id,
+                                        SessionEvent::PointerPosition { x, y },
+                                    );
+                                }
+                                RdpSessionEvent::PointerBitmap {
+                                    width,
+                                    height,
+                                    hotspot_x,
+                                    hotspot_y,
+                                    rgba,
+                                } => {
+                                    push_event(
+                                        &inner,
+                                        id,
+                                        SessionEvent::PointerBitmap {
+                                            width,
+                                            height,
+                                            hotspot_x,
+                                            hotspot_y,
+                                            rgba,
+                                        },
+                                    );
+                                }
                                 RdpSessionEvent::Terminate(reason) => {
                                     terminated = Some(reason);
                                 }
@@ -643,9 +719,10 @@ async fn run_rdp(
                     if let (Some((width, height)), Some(rgba)) =
                         (session.framebuffer_dimensions(), session.framebuffer())
                     {
-                        frame_emitter.emit(&inner, id, width, height, rgba);
+                        frame_emitter.emit_within(&inner, id, width, height, rgba, dirty_bounds);
                     }
                     frame_dirty = false;
+                    dirty_bounds = None;
                 }
             }
             command = commands.recv() => {
@@ -1152,6 +1229,31 @@ mod tests {
                 rgba: resized,
             }]
         );
+    }
+
+    #[test]
+    fn frame_emitter_limits_diff_scan_to_dirty_bounds() {
+        let (inner, id) = test_state();
+        let mut emitter = FrameEmitter::default();
+        let mut frame = vec![0u8; 4 * 2 * 4];
+        emitter.emit(&inner, id, 4, 2, &frame);
+        assert_eq!(drain(&inner, id).len(), 1);
+
+        set_pixel(&mut frame, 4, 2, 1, [7, 8, 9, 10]);
+        emitter.emit_within(&inner, id, 4, 2, &frame, Some((2, 1, 3, 2)));
+        assert_eq!(
+            drain(&inner, id),
+            vec![SessionEvent::FramePatch {
+                x: 2,
+                y: 1,
+                width: 1,
+                height: 1,
+                rgba: vec![7, 8, 9, 10],
+            }]
+        );
+
+        emitter.emit_within(&inner, id, 4, 2, &frame, Some((4, 0, 8, 2)));
+        assert!(drain(&inner, id).is_empty());
     }
 
     #[test]

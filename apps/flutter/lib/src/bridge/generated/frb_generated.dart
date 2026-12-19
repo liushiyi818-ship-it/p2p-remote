@@ -2378,6 +2378,23 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           height: dco_decode_u_32(raw[4]),
           rgba: dco_decode_list_prim_u_8_strict(raw[5]),
         );
+      case 12:
+        return SessionEvent_PointerDefault();
+      case 13:
+        return SessionEvent_PointerHidden();
+      case 14:
+        return SessionEvent_PointerPosition(
+          x: dco_decode_u_16(raw[1]),
+          y: dco_decode_u_16(raw[2]),
+        );
+      case 15:
+        return SessionEvent_PointerBitmap(
+          width: dco_decode_u_16(raw[1]),
+          height: dco_decode_u_16(raw[2]),
+          hotspotX: dco_decode_u_16(raw[3]),
+          hotspotY: dco_decode_u_16(raw[4]),
+          rgba: dco_decode_list_prim_u_8_strict(raw[5]),
+        );
       default:
         throw Exception("unreachable");
     }
@@ -3209,6 +3226,26 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
             y: var_y,
             width: var_width,
             height: var_height,
+            rgba: var_rgba);
+      case 12:
+        return SessionEvent_PointerDefault();
+      case 13:
+        return SessionEvent_PointerHidden();
+      case 14:
+        var var_x = sse_decode_u_16(deserializer);
+        var var_y = sse_decode_u_16(deserializer);
+        return SessionEvent_PointerPosition(x: var_x, y: var_y);
+      case 15:
+        var var_width = sse_decode_u_16(deserializer);
+        var var_height = sse_decode_u_16(deserializer);
+        var var_hotspotX = sse_decode_u_16(deserializer);
+        var var_hotspotY = sse_decode_u_16(deserializer);
+        var var_rgba = sse_decode_list_prim_u_8_strict(deserializer);
+        return SessionEvent_PointerBitmap(
+            width: var_width,
+            height: var_height,
+            hotspotX: var_hotspotX,
+            hotspotY: var_hotspotY,
             rgba: var_rgba);
       default:
         throw UnimplementedError('');
@@ -4223,6 +4260,27 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         sse_encode_u_32(y, serializer);
         sse_encode_u_32(width, serializer);
         sse_encode_u_32(height, serializer);
+        sse_encode_list_prim_u_8_strict(rgba, serializer);
+      case SessionEvent_PointerDefault():
+        sse_encode_i_32(12, serializer);
+      case SessionEvent_PointerHidden():
+        sse_encode_i_32(13, serializer);
+      case SessionEvent_PointerPosition(x: final x, y: final y):
+        sse_encode_i_32(14, serializer);
+        sse_encode_u_16(x, serializer);
+        sse_encode_u_16(y, serializer);
+      case SessionEvent_PointerBitmap(
+          width: final width,
+          height: final height,
+          hotspotX: final hotspotX,
+          hotspotY: final hotspotY,
+          rgba: final rgba
+        ):
+        sse_encode_i_32(15, serializer);
+        sse_encode_u_16(width, serializer);
+        sse_encode_u_16(height, serializer);
+        sse_encode_u_16(hotspotX, serializer);
+        sse_encode_u_16(hotspotY, serializer);
         sse_encode_list_prim_u_8_strict(rgba, serializer);
     }
   }

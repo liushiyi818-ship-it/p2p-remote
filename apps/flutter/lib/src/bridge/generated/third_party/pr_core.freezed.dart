@@ -615,6 +615,10 @@ extension SessionEventPatterns on SessionEvent {
     TResult Function(SessionEvent_AudioClose value)? audioClose,
     TResult Function(SessionEvent_Frame value)? frame,
     TResult Function(SessionEvent_FramePatch value)? framePatch,
+    TResult Function(SessionEvent_PointerDefault value)? pointerDefault,
+    TResult Function(SessionEvent_PointerHidden value)? pointerHidden,
+    TResult Function(SessionEvent_PointerPosition value)? pointerPosition,
+    TResult Function(SessionEvent_PointerBitmap value)? pointerBitmap,
     required TResult orElse(),
   }) {
     final _that = this;
@@ -643,6 +647,14 @@ extension SessionEventPatterns on SessionEvent {
         return frame(_that);
       case SessionEvent_FramePatch() when framePatch != null:
         return framePatch(_that);
+      case SessionEvent_PointerDefault() when pointerDefault != null:
+        return pointerDefault(_that);
+      case SessionEvent_PointerHidden() when pointerHidden != null:
+        return pointerHidden(_that);
+      case SessionEvent_PointerPosition() when pointerPosition != null:
+        return pointerPosition(_that);
+      case SessionEvent_PointerBitmap() when pointerBitmap != null:
+        return pointerBitmap(_that);
       case _:
         return orElse();
     }
@@ -676,6 +688,11 @@ extension SessionEventPatterns on SessionEvent {
     required TResult Function(SessionEvent_AudioClose value) audioClose,
     required TResult Function(SessionEvent_Frame value) frame,
     required TResult Function(SessionEvent_FramePatch value) framePatch,
+    required TResult Function(SessionEvent_PointerDefault value) pointerDefault,
+    required TResult Function(SessionEvent_PointerHidden value) pointerHidden,
+    required TResult Function(SessionEvent_PointerPosition value)
+        pointerPosition,
+    required TResult Function(SessionEvent_PointerBitmap value) pointerBitmap,
   }) {
     final _that = this;
     switch (_that) {
@@ -703,6 +720,14 @@ extension SessionEventPatterns on SessionEvent {
         return frame(_that);
       case SessionEvent_FramePatch():
         return framePatch(_that);
+      case SessionEvent_PointerDefault():
+        return pointerDefault(_that);
+      case SessionEvent_PointerHidden():
+        return pointerHidden(_that);
+      case SessionEvent_PointerPosition():
+        return pointerPosition(_that);
+      case SessionEvent_PointerBitmap():
+        return pointerBitmap(_that);
     }
   }
 
@@ -732,6 +757,10 @@ extension SessionEventPatterns on SessionEvent {
     TResult? Function(SessionEvent_AudioClose value)? audioClose,
     TResult? Function(SessionEvent_Frame value)? frame,
     TResult? Function(SessionEvent_FramePatch value)? framePatch,
+    TResult? Function(SessionEvent_PointerDefault value)? pointerDefault,
+    TResult? Function(SessionEvent_PointerHidden value)? pointerHidden,
+    TResult? Function(SessionEvent_PointerPosition value)? pointerPosition,
+    TResult? Function(SessionEvent_PointerBitmap value)? pointerBitmap,
   }) {
     final _that = this;
     switch (_that) {
@@ -759,6 +788,14 @@ extension SessionEventPatterns on SessionEvent {
         return frame(_that);
       case SessionEvent_FramePatch() when framePatch != null:
         return framePatch(_that);
+      case SessionEvent_PointerDefault() when pointerDefault != null:
+        return pointerDefault(_that);
+      case SessionEvent_PointerHidden() when pointerHidden != null:
+        return pointerHidden(_that);
+      case SessionEvent_PointerPosition() when pointerPosition != null:
+        return pointerPosition(_that);
+      case SessionEvent_PointerBitmap() when pointerBitmap != null:
+        return pointerBitmap(_that);
       case _:
         return null;
     }
@@ -794,6 +831,12 @@ extension SessionEventPatterns on SessionEvent {
     TResult Function(int width, int height, Uint8List rgba)? frame,
     TResult Function(int x, int y, int width, int height, Uint8List rgba)?
         framePatch,
+    TResult Function()? pointerDefault,
+    TResult Function()? pointerHidden,
+    TResult Function(int x, int y)? pointerPosition,
+    TResult Function(
+            int width, int height, int hotspotX, int hotspotY, Uint8List rgba)?
+        pointerBitmap,
     required TResult orElse(),
   }) {
     final _that = this;
@@ -824,6 +867,15 @@ extension SessionEventPatterns on SessionEvent {
       case SessionEvent_FramePatch() when framePatch != null:
         return framePatch(
             _that.x, _that.y, _that.width, _that.height, _that.rgba);
+      case SessionEvent_PointerDefault() when pointerDefault != null:
+        return pointerDefault();
+      case SessionEvent_PointerHidden() when pointerHidden != null:
+        return pointerHidden();
+      case SessionEvent_PointerPosition() when pointerPosition != null:
+        return pointerPosition(_that.x, _that.y);
+      case SessionEvent_PointerBitmap() when pointerBitmap != null:
+        return pointerBitmap(_that.width, _that.height, _that.hotspotX,
+            _that.hotspotY, _that.rgba);
       case _:
         return orElse();
     }
@@ -862,6 +914,12 @@ extension SessionEventPatterns on SessionEvent {
     required TResult Function(
             int x, int y, int width, int height, Uint8List rgba)
         framePatch,
+    required TResult Function() pointerDefault,
+    required TResult Function() pointerHidden,
+    required TResult Function(int x, int y) pointerPosition,
+    required TResult Function(
+            int width, int height, int hotspotX, int hotspotY, Uint8List rgba)
+        pointerBitmap,
   }) {
     final _that = this;
     switch (_that) {
@@ -891,6 +949,15 @@ extension SessionEventPatterns on SessionEvent {
       case SessionEvent_FramePatch():
         return framePatch(
             _that.x, _that.y, _that.width, _that.height, _that.rgba);
+      case SessionEvent_PointerDefault():
+        return pointerDefault();
+      case SessionEvent_PointerHidden():
+        return pointerHidden();
+      case SessionEvent_PointerPosition():
+        return pointerPosition(_that.x, _that.y);
+      case SessionEvent_PointerBitmap():
+        return pointerBitmap(_that.width, _that.height, _that.hotspotX,
+            _that.hotspotY, _that.rgba);
     }
   }
 
@@ -924,6 +991,12 @@ extension SessionEventPatterns on SessionEvent {
     TResult? Function(int width, int height, Uint8List rgba)? frame,
     TResult? Function(int x, int y, int width, int height, Uint8List rgba)?
         framePatch,
+    TResult? Function()? pointerDefault,
+    TResult? Function()? pointerHidden,
+    TResult? Function(int x, int y)? pointerPosition,
+    TResult? Function(
+            int width, int height, int hotspotX, int hotspotY, Uint8List rgba)?
+        pointerBitmap,
   }) {
     final _that = this;
     switch (_that) {
@@ -953,6 +1026,15 @@ extension SessionEventPatterns on SessionEvent {
       case SessionEvent_FramePatch() when framePatch != null:
         return framePatch(
             _that.x, _that.y, _that.width, _that.height, _that.rgba);
+      case SessionEvent_PointerDefault() when pointerDefault != null:
+        return pointerDefault();
+      case SessionEvent_PointerHidden() when pointerHidden != null:
+        return pointerHidden();
+      case SessionEvent_PointerPosition() when pointerPosition != null:
+        return pointerPosition(_that.x, _that.y);
+      case SessionEvent_PointerBitmap() when pointerBitmap != null:
+        return pointerBitmap(_that.width, _that.height, _that.hotspotX,
+            _that.hotspotY, _that.rgba);
       case _:
         return null;
     }
@@ -1725,6 +1807,230 @@ class _$SessionEvent_FramePatchCopyWithImpl<$Res>
       height: null == height
           ? _self.height
           : height // ignore: cast_nullable_to_non_nullable
+              as int,
+      rgba: null == rgba
+          ? _self.rgba
+          : rgba // ignore: cast_nullable_to_non_nullable
+              as Uint8List,
+    ));
+  }
+}
+
+/// @nodoc
+
+class SessionEvent_PointerDefault extends SessionEvent {
+  const SessionEvent_PointerDefault() : super._();
+
+  @override
+  bool operator ==(Object other) {
+    return identical(this, other) ||
+        (other.runtimeType == runtimeType &&
+            other is SessionEvent_PointerDefault);
+  }
+
+  @override
+  int get hashCode => runtimeType.hashCode;
+
+  @override
+  String toString() {
+    return 'SessionEvent.pointerDefault()';
+  }
+}
+
+/// @nodoc
+
+class SessionEvent_PointerHidden extends SessionEvent {
+  const SessionEvent_PointerHidden() : super._();
+
+  @override
+  bool operator ==(Object other) {
+    return identical(this, other) ||
+        (other.runtimeType == runtimeType &&
+            other is SessionEvent_PointerHidden);
+  }
+
+  @override
+  int get hashCode => runtimeType.hashCode;
+
+  @override
+  String toString() {
+    return 'SessionEvent.pointerHidden()';
+  }
+}
+
+/// @nodoc
+
+class SessionEvent_PointerPosition extends SessionEvent {
+  const SessionEvent_PointerPosition({required this.x, required this.y})
+      : super._();
+
+  final int x;
+  final int y;
+
+  /// Create a copy of SessionEvent
+  /// with the given fields replaced by the non-null parameter values.
+  @JsonKey(includeFromJson: false, includeToJson: false)
+  @pragma('vm:prefer-inline')
+  $SessionEvent_PointerPositionCopyWith<SessionEvent_PointerPosition>
+      get copyWith => _$SessionEvent_PointerPositionCopyWithImpl<
+          SessionEvent_PointerPosition>(this, _$identity);
+
+  @override
+  bool operator ==(Object other) {
+    return identical(this, other) ||
+        (other.runtimeType == runtimeType &&
+            other is SessionEvent_PointerPosition &&
+            (identical(other.x, x) || other.x == x) &&
+            (identical(other.y, y) || other.y == y));
+  }
+
+  @override
+  int get hashCode {
+    return Object.hash(runtimeType, x, y);
+  }
+
+  @override
+  String toString() {
+    return 'SessionEvent.pointerPosition(x: $x, y: $y)';
+  }
+}
+
+/// @nodoc
+abstract mixin class $SessionEvent_PointerPositionCopyWith<$Res>
+    implements $SessionEventCopyWith<$Res> {
+  factory $SessionEvent_PointerPositionCopyWith(
+          SessionEvent_PointerPosition value,
+          $Res Function(SessionEvent_PointerPosition) _then) =
+      _$SessionEvent_PointerPositionCopyWithImpl;
+  @useResult
+  $Res call({int x, int y});
+}
+
+/// @nodoc
+class _$SessionEvent_PointerPositionCopyWithImpl<$Res>
+    implements $SessionEvent_PointerPositionCopyWith<$Res> {
+  _$SessionEvent_PointerPositionCopyWithImpl(this._self, this._then);
+
+  final SessionEvent_PointerPosition _self;
+  final $Res Function(SessionEvent_PointerPosition) _then;
+
+  /// Create a copy of SessionEvent
+  /// with the given fields replaced by the non-null parameter values.
+  @pragma('vm:prefer-inline')
+  $Res call({
+    Object? x = null,
+    Object? y = null,
+  }) {
+    return _then(SessionEvent_PointerPosition(
+      x: null == x
+          ? _self.x
+          : x // ignore: cast_nullable_to_non_nullable
+              as int,
+      y: null == y
+          ? _self.y
+          : y // ignore: cast_nullable_to_non_nullable
+              as int,
+    ));
+  }
+}
+
+/// @nodoc
+
+class SessionEvent_PointerBitmap extends SessionEvent {
+  const SessionEvent_PointerBitmap(
+      {required this.width,
+      required this.height,
+      required this.hotspotX,
+      required this.hotspotY,
+      required this.rgba})
+      : super._();
+
+  final int width;
+  final int height;
+  final int hotspotX;
+  final int hotspotY;
+  final Uint8List rgba;
+
+  /// Create a copy of SessionEvent
+  /// with the given fields replaced by the non-null parameter values.
+  @JsonKey(includeFromJson: false, includeToJson: false)
+  @pragma('vm:prefer-inline')
+  $SessionEvent_PointerBitmapCopyWith<SessionEvent_PointerBitmap>
+      get copyWith =>
+          _$SessionEvent_PointerBitmapCopyWithImpl<SessionEvent_PointerBitmap>(
+              this, _$identity);
+
+  @override
+  bool operator ==(Object other) {
+    return identical(this, other) ||
+        (other.runtimeType == runtimeType &&
+            other is SessionEvent_PointerBitmap &&
+            (identical(other.width, width) || other.width == width) &&
+            (identical(other.height, height) || other.height == height) &&
+            (identical(other.hotspotX, hotspotX) ||
+                other.hotspotX == hotspotX) &&
+            (identical(other.hotspotY, hotspotY) ||
+                other.hotspotY == hotspotY) &&
+            const DeepCollectionEquality().equals(other.rgba, rgba));
+  }
+
+  @override
+  int get hashCode {
+    return Object.hash(runtimeType, width, height, hotspotX, hotspotY,
+        const DeepCollectionEquality().hash(rgba));
+  }
+
+  @override
+  String toString() {
+    return 'SessionEvent.pointerBitmap(width: $width, height: $height, hotspotX: $hotspotX, hotspotY: $hotspotY, rgba: $rgba)';
+  }
+}
+
+/// @nodoc
+abstract mixin class $SessionEvent_PointerBitmapCopyWith<$Res>
+    implements $SessionEventCopyWith<$Res> {
+  factory $SessionEvent_PointerBitmapCopyWith(SessionEvent_PointerBitmap value,
+          $Res Function(SessionEvent_PointerBitmap) _then) =
+      _$SessionEvent_PointerBitmapCopyWithImpl;
+  @useResult
+  $Res call(
+      {int width, int height, int hotspotX, int hotspotY, Uint8List rgba});
+}
+
+/// @nodoc
+class _$SessionEvent_PointerBitmapCopyWithImpl<$Res>
+    implements $SessionEvent_PointerBitmapCopyWith<$Res> {
+  _$SessionEvent_PointerBitmapCopyWithImpl(this._self, this._then);
+
+  final SessionEvent_PointerBitmap _self;
+  final $Res Function(SessionEvent_PointerBitmap) _then;
+
+  /// Create a copy of SessionEvent
+  /// with the given fields replaced by the non-null parameter values.
+  @pragma('vm:prefer-inline')
+  $Res call({
+    Object? width = null,
+    Object? height = null,
+    Object? hotspotX = null,
+    Object? hotspotY = null,
+    Object? rgba = null,
+  }) {
+    return _then(SessionEvent_PointerBitmap(
+      width: null == width
+          ? _self.width
+          : width // ignore: cast_nullable_to_non_nullable
+              as int,
+      height: null == height
+          ? _self.height
+          : height // ignore: cast_nullable_to_non_nullable
+              as int,
+      hotspotX: null == hotspotX
+          ? _self.hotspotX
+          : hotspotX // ignore: cast_nullable_to_non_nullable
+              as int,
+      hotspotY: null == hotspotY
+          ? _self.hotspotY
+          : hotspotY // ignore: cast_nullable_to_non_nullable
               as int,
       rgba: null == rgba
           ? _self.rgba
