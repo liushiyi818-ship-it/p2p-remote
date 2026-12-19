@@ -1589,6 +1589,11 @@ class RustLibWire implements BaseWire {
   void wire__crate__SessionManager_new(NativePortType port_) =>
       wasmModule.wire__crate__SessionManager_new(port_);
 
+  void wire__crate__SessionManager_send_clipboard_text(
+          NativePortType port_, int that, JSAny session_id, String text) =>
+      wasmModule.wire__crate__SessionManager_send_clipboard_text(
+          port_, that, session_id, text);
+
   void wire__crate__SessionManager_send_input(
           NativePortType port_, int that, JSAny session_id, JSAny event) =>
       wasmModule.wire__crate__SessionManager_send_input(
@@ -1845,6 +1850,9 @@ extension type RustLibWasmModule._(JSObject _) implements JSObject {
       NativePortType port_, int that, JSAny session_id);
 
   external void wire__crate__SessionManager_new(NativePortType port_);
+
+  external void wire__crate__SessionManager_send_clipboard_text(
+      NativePortType port_, int that, JSAny session_id, String text);
 
   external void wire__crate__SessionManager_send_input(
       NativePortType port_, int that, JSAny session_id, JSAny event);

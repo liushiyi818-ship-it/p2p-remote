@@ -253,6 +253,9 @@ abstract class PrFfiBridge {
   );
   Future<void> sendScroll(int sessionId, int dx, int dy);
   Future<void> sendKey(int sessionId, int keysym, int keycode, bool pressed);
+
+  /// 发送本地剪贴板文本到远端（RDP CLIPRDR / VNC ClientCutText）。
+  Future<void> sendClipboardText(int sessionId, String text);
   Future<void> closeSession(int sessionId);
 }
 
@@ -276,6 +279,9 @@ class MockPrFfiBridge implements PrFfiBridge {
 
   /// 测试辅助：记录 `sendScroll` 转发的滚轮事件。
   final List<({int sessionId, int dx, int dy})> sentScrolls = [];
+
+  /// 测试辅助：记录 `sendClipboardText` 转发的剪贴板文本。
+  final List<({int sessionId, String text})> sentClipboardTexts = [];
 
   @override
   Future<List<DiscoveredDevice>> discoverLanDevices(
@@ -527,6 +533,12 @@ class MockPrFfiBridge implements PrFfiBridge {
   Future<void> sendKey(
       int sessionId, int keysym, int keycode, bool pressed) async {
     sentKeys.add((sessionId: sessionId, keysym: keysym, pressed: pressed));
+  }
+
+  @override
+  Future<void> sendClipboardText(int sessionId, String text) async {
+    _require(sessionId);
+    sentClipboardTexts.add((sessionId: sessionId, text: text));
   }
 
   @override

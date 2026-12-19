@@ -45,7 +45,7 @@ flutter_rust_bridge::frb_generated_boilerplate!(
     default_rust_auto_opaque = RustAutoOpaqueNom,
 );
 pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_VERSION: &str = "2.13.0";
-pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = 432731427;
+pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = -420371667;
 
 // Section: executor
 
@@ -1007,6 +1007,51 @@ fn wire__crate__SessionManager_new_impl(port_: flutter_rust_bridge::for_generate
             move |context| {
                 transform_result_dco::<_, _, ()>((move || {
                     let output_ok = Ok::<_, ()>(crate::SessionManager::new())?;
+                    std::result::Result::Ok(output_ok)
+                })())
+            }
+        },
+    )
+}
+fn wire__crate__SessionManager_send_clipboard_text_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    that: impl CstDecode<
+        RustOpaqueNom<flutter_rust_bridge::for_generated::RustAutoOpaqueInner<SessionManager>>,
+    >,
+    session_id: impl CstDecode<u64>,
+    text: impl CstDecode<String>,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::DcoCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "SessionManager_send_clipboard_text",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let api_that = that.cst_decode();
+            let api_session_id = session_id.cst_decode();
+            let api_text = text.cst_decode();
+            move |context| {
+                transform_result_dco::<_, _, crate::ffi_error::FfiError>((move || {
+                    let mut api_that_guard = None;
+                    let decode_indices_ =
+                        flutter_rust_bridge::for_generated::lockable_compute_decode_order(vec![
+                            flutter_rust_bridge::for_generated::LockableOrderInfo::new(
+                                &api_that, 0, false,
+                            ),
+                        ]);
+                    for i in decode_indices_ {
+                        match i {
+                            0 => api_that_guard = Some(api_that.lockable_decode_sync_ref()),
+                            _ => unreachable!(),
+                        }
+                    }
+                    let api_that_guard = api_that_guard.unwrap();
+                    let output_ok = crate::SessionManager::send_clipboard_text(
+                        &*api_that_guard,
+                        api_session_id,
+                        api_text,
+                    )?;
                     std::result::Result::Ok(output_ok)
                 })())
             }
@@ -5091,6 +5136,16 @@ mod io {
     }
 
     #[unsafe(no_mangle)]
+    pub extern "C" fn frbgen_p2p_remote_flutter_wire__crate__SessionManager_send_clipboard_text(
+        port_: i64,
+        that: usize,
+        session_id: u64,
+        text: *mut wire_cst_list_prim_u_8_strict,
+    ) {
+        wire__crate__SessionManager_send_clipboard_text_impl(port_, that, session_id, text)
+    }
+
+    #[unsafe(no_mangle)]
     pub extern "C" fn frbgen_p2p_remote_flutter_wire__crate__SessionManager_send_input(
         port_: i64,
         that: usize,
@@ -7023,6 +7078,16 @@ mod web {
     #[wasm_bindgen]
     pub fn wire__crate__SessionManager_new(port_: flutter_rust_bridge::for_generated::MessagePort) {
         wire__crate__SessionManager_new_impl(port_)
+    }
+
+    #[wasm_bindgen]
+    pub fn wire__crate__SessionManager_send_clipboard_text(
+        port_: flutter_rust_bridge::for_generated::MessagePort,
+        that: flutter_rust_bridge::for_generated::wasm_bindgen::JsValue,
+        session_id: flutter_rust_bridge::for_generated::wasm_bindgen::JsValue,
+        text: String,
+    ) {
+        wire__crate__SessionManager_send_clipboard_text_impl(port_, that, session_id, text)
     }
 
     #[wasm_bindgen]

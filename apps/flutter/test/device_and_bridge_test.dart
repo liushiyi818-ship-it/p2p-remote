@@ -360,6 +360,89 @@ void main() {
     );
   });
 
+  testWidgets('SessionPage syncs remote clipboard and sends local clipboard',
+      (tester) async {
+    final bridge = MockPrFfiBridge();
+    var platformClipboard = '';
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'Clipboard.getData') {
+        return <String, dynamic>{'text': platformClipboard};
+      }
+      if (call.method == 'Clipboard.setData') {
+        final args = call.arguments as Map<Object?, Object?>?;
+        platformClipboard = (args?['text'] as String?) ?? '';
+        return null;
+      }
+      return null;
+    });
+    addTearDown(() {
+      messenger.setMockMethodCallHandler(SystemChannels.platform, null);
+    });
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Builder(
+          builder: (context) => ElevatedButton(
+            onPressed: () {
+              Navigator.of(context).push(
+                MaterialPageRoute<void>(
+                  builder: (_) => SessionPage(
+                    device: const RemoteDevice(
+                      id: 'clipboard-vnc',
+                      name: 'Clipboard VNC',
+                      host: '192.168.1.43',
+                      port: 5900,
+                      protocol: ProtocolKind.vnc,
+                    ),
+                    bridge: bridge,
+                  ),
+                ),
+              );
+            },
+            child: const Text('open-clipboard-session'),
+          ),
+        ),
+      ),
+    );
+
+    await tester.tap(find.text('open-clipboard-session'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+    await tester.tap(find.byKey(const Key('session-connect')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.pump();
+    expect(find.text('已连接'), findsOneWidget);
+
+    bridge.emitSessionEvent(1, const SessionClipboardText('remote clip'));
+    await tester.pump(const Duration(milliseconds: 100));
+    await tester.pump();
+    expect(platformClipboard, 'remote clip');
+    expect(find.textContaining('远端剪贴板已同步'), findsOneWidget);
+
+    platformClipboard = 'local clip';
+    await tester.tap(find.byKey(const Key('session-send-clipboard')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(
+      bridge.sentClipboardTexts.single,
+      (sessionId: 1, text: 'local clip'),
+    );
+
+    platformClipboard = '';
+    await tester.tap(find.byKey(const Key('session-send-clipboard')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(bridge.sentClipboardTexts, hasLength(1));
+    expect(find.text('本地剪贴板为空'), findsOneWidget);
+
+    await tester
+        .pumpWidget(MaterialApp(key: UniqueKey(), home: const SizedBox()));
+    await tester.pump();
+  });
+
   testWidgets(
       'SessionPage confirms unknown host certificate via TOFU and reconnects with pin',
       (tester) async {

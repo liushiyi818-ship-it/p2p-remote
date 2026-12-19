@@ -11,8 +11,9 @@ use pr_rdp::{
     RdpSessionEvent,
 };
 use pr_vnc::{
-    encode_framebuffer_update_request, encode_input_event, probe_vencrypt_tls_certificate,
-    RsaAesServerKey, VncAuthConfig, VncConfig, VncEvent, VncTcpClient, VncTlsConfig,
+    encode_client_cut_text, encode_framebuffer_update_request, encode_input_event,
+    probe_vencrypt_tls_certificate, RsaAesServerKey, VncAuthConfig, VncConfig, VncEvent,
+    VncTcpClient, VncTlsConfig,
 };
 use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
@@ -27,6 +28,7 @@ const FRAME_INTERVAL: Duration = Duration::from_millis(33);
 pub(crate) enum SessionCommand {
     Input(InputEvent),
     Resize { width: u16, height: u16 },
+    ClipboardText(String),
     Close,
 }
 
@@ -397,6 +399,9 @@ async fn run_rdp(
                     Some(SessionCommand::Resize { width, height }) => {
                         let _ = session.resize(width, height).await;
                     }
+                    Some(SessionCommand::ClipboardText(text)) => {
+                        let _ = session.set_local_clipboard_text(text).await;
+                    }
                     Some(SessionCommand::Close) | None => {
                         if session.is_connected() {
                             let _ = session.release_all_input().await;
@@ -741,6 +746,9 @@ async fn run_vnc(
                         let _ = write_tx.send(encode_input_event(&event));
                     }
                     Some(SessionCommand::Resize { .. }) => {}
+                    Some(SessionCommand::ClipboardText(text)) => {
+                        let _ = write_tx.send(encode_client_cut_text(&text));
+                    }
                     Some(SessionCommand::Close) | None => break,
                 }
             }

@@ -75,7 +75,7 @@ class RustLib extends BaseEntrypoint<RustLibApi, RustLibApiImpl, RustLibWire> {
   String get codegenVersion => '2.13.0';
 
   @override
-  int get rustContentHash => 432731427;
+  int get rustContentHash => -420371667;
 
   static const kDefaultExternalLibraryLoaderConfig =
       ExternalLibraryLoaderConfig(
@@ -166,6 +166,11 @@ abstract class RustLibApi extends BaseApi {
       {required SessionManager that, required BigInt sessionId});
 
   Future<SessionManager> crateSessionManagerNew();
+
+  Future<void> crateSessionManagerSendClipboardText(
+      {required SessionManager that,
+      required BigInt sessionId,
+      required String text});
 
   Future<BigInt> crateSessionManagerSendInput(
       {required SessionManager that,
@@ -1028,6 +1033,37 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   TaskConstMeta get kCrateSessionManagerNewConstMeta => const TaskConstMeta(
         debugName: "SessionManager_new",
         argNames: [],
+      );
+
+  @override
+  Future<void> crateSessionManagerSendClipboardText(
+      {required SessionManager that,
+      required BigInt sessionId,
+      required String text}) {
+    return handler.executeNormal(NormalTask(
+      callFfi: (port_) {
+        var arg0 =
+            cst_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerSessionManager(
+                that);
+        var arg1 = cst_encode_u_64(sessionId);
+        var arg2 = cst_encode_String(text);
+        return wire.wire__crate__SessionManager_send_clipboard_text(
+            port_, arg0, arg1, arg2);
+      },
+      codec: DcoCodec(
+        decodeSuccessData: dco_decode_unit,
+        decodeErrorData: dco_decode_ffi_error,
+      ),
+      constMeta: kCrateSessionManagerSendClipboardTextConstMeta,
+      argValues: [that, sessionId, text],
+      apiImpl: this,
+    ));
+  }
+
+  TaskConstMeta get kCrateSessionManagerSendClipboardTextConstMeta =>
+      const TaskConstMeta(
+        debugName: "SessionManager_send_clipboard_text",
+        argNames: ["that", "sessionId", "text"],
       );
 
   @override
@@ -4422,6 +4458,12 @@ class SessionManagerImpl extends RustOpaque implements SessionManager {
   Future<SessionSnapshot> markConnected({required BigInt sessionId}) =>
       RustLib.instance.api
           .crateSessionManagerMarkConnected(that: this, sessionId: sessionId);
+
+  /// 发送本地剪贴板文本到远端（RDP CLIPRDR / VNC ClientCutText）。
+  Future<void> sendClipboardText(
+          {required BigInt sessionId, required String text}) =>
+      RustLib.instance.api.crateSessionManagerSendClipboardText(
+          that: this, sessionId: sessionId, text: text);
 
   /// 投递统一输入事件（触控板/直触/键盘均已映射为 `InputEvent`）。
   Future<BigInt> sendInput(

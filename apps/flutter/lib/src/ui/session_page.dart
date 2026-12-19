@@ -18,6 +18,7 @@ import 'keysym.dart';
 /// - 无外部纹理时将 `SessionEvent::Frame` 的 RGBA8 远端帧经 `decodeImageFromPixels` 解码后用 `RawImage` 显示
 /// - 触控板模式 / 直触模式切换与手势坐标转发
 /// - 硬件键盘按键（含修饰键/方向键/功能键）与滚轮转发、软键盘/输入法文本发送
+/// - 剪贴板同步：远端文本自动写入本机剪贴板，本地剪贴板一键发送到远端
 /// - 动态分辨率切换（`updateDisplay`）
 /// - 粘性修饰键（Ctrl / Alt / Meta / Shift）与方向键工具栏
 class SessionPage extends StatefulWidget {
@@ -256,16 +257,7 @@ class _SessionPageState extends State<SessionPage> {
       }
       if (stopPolling) _stopPolling();
       if (clipboard != null) {
-        ScaffoldMessenger.maybeOf(context)?.showSnackBar(
-          SnackBar(
-            content: Text(
-              '远端剪贴板：$clipboard',
-              maxLines: 2,
-              overflow: TextOverflow.ellipsis,
-            ),
-            duration: const Duration(seconds: 2),
-          ),
-        );
+        unawaited(_handleRemoteClipboard(clipboard));
       }
       if (frame != null) {
         _scheduleFrameDecode(frame);
@@ -528,6 +520,47 @@ class _SessionPageState extends State<SessionPage> {
     return KeyEventResult.ignored;
   }
 
+  void _showSnack(String message,
+      {Duration duration = const Duration(seconds: 2)}) {
+    final messenger = ScaffoldMessenger.maybeOf(context);
+    if (messenger == null) return;
+    messenger.removeCurrentSnackBar();
+    messenger.showSnackBar(SnackBar(
+      content: Text(message, maxLines: 2, overflow: TextOverflow.ellipsis),
+      duration: duration,
+    ));
+  }
+
+  Future<void> _handleRemoteClipboard(String text) async {
+    try {
+      await Clipboard.setData(ClipboardData(text: text));
+    } catch (_) {
+      // 平台剪贴板不可用时仍提示远端文本。
+    }
+    if (!mounted) return;
+    _showSnack('远端剪贴板已同步：$text');
+  }
+
+  Future<void> _sendLocalClipboard() async {
+    final id = _sessionId;
+    if (id == null) return;
+    final data = await Clipboard.getData(Clipboard.kTextPlain);
+    if (!mounted) return;
+    final text = data?.text;
+    if (text == null || text.isEmpty) {
+      _showSnack('本地剪贴板为空');
+      return;
+    }
+    try {
+      await widget.bridge.sendClipboardText(id, text);
+      if (!mounted) return;
+      _showSnack('已发送剪贴板内容到远端（${text.length} 字符）');
+    } catch (err) {
+      if (!mounted) return;
+      _showSnack('发送剪贴板失败：$err', duration: const Duration(seconds: 3));
+    }
+  }
+
   Future<void> _openSendTextDialog() async {
     final text = await showDialog<String>(
       context: context,
@@ -615,6 +648,12 @@ class _SessionPageState extends State<SessionPage> {
               tooltip: '发送文本（软键盘/输入法）',
               icon: const Icon(Icons.keyboard),
               onPressed: _openSendTextDialog,
+            ),
+            IconButton(
+              key: const Key('session-send-clipboard'),
+              tooltip: '发送本地剪贴板到远端',
+              icon: const Icon(Icons.content_paste),
+              onPressed: _sendLocalClipboard,
             ),
             PopupMenuButton<(int, int)>(
               tooltip: '切换分辨率',

@@ -393,6 +393,11 @@ void frbgen_p2p_remote_flutter_wire__crate__SessionManager_mark_connected(int64_
 
 void frbgen_p2p_remote_flutter_wire__crate__SessionManager_new(int64_t port_);
 
+void frbgen_p2p_remote_flutter_wire__crate__SessionManager_send_clipboard_text(int64_t port_,
+                                                                               uintptr_t that,
+                                                                               uint64_t session_id,
+                                                                               struct wire_cst_list_prim_u_8_strict *text);
+
 void frbgen_p2p_remote_flutter_wire__crate__SessionManager_send_input(int64_t port_,
                                                                       uintptr_t that,
                                                                       uint64_t session_id,
@@ -589,6 +594,7 @@ static int64_t dummy_method_to_enforce_bundling(void) {
     dummy_var ^= ((int64_t) (void*) frbgen_p2p_remote_flutter_wire__crate__SessionManager_list_snapshots);
     dummy_var ^= ((int64_t) (void*) frbgen_p2p_remote_flutter_wire__crate__SessionManager_mark_connected);
     dummy_var ^= ((int64_t) (void*) frbgen_p2p_remote_flutter_wire__crate__SessionManager_new);
+    dummy_var ^= ((int64_t) (void*) frbgen_p2p_remote_flutter_wire__crate__SessionManager_send_clipboard_text);
     dummy_var ^= ((int64_t) (void*) frbgen_p2p_remote_flutter_wire__crate__SessionManager_send_input);
     dummy_var ^= ((int64_t) (void*) frbgen_p2p_remote_flutter_wire__crate__SessionManager_snapshot);
     dummy_var ^= ((int64_t) (void*) frbgen_p2p_remote_flutter_wire__crate__SessionManager_update_display);

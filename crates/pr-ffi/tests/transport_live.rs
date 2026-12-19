@@ -39,6 +39,7 @@ enum ServerReport {
         pressed: bool,
         keysym: u32,
     },
+    CutText(String),
     Closed,
 }
 
@@ -177,6 +178,9 @@ async fn serve_rfb(
                 let len = u32::from_be_bytes([head[3], head[4], head[5], head[6]]) as usize;
                 let mut rest = vec![0u8; len];
                 stream.read_exact(&mut rest).await?;
+                let _ = reports.send(ServerReport::CutText(
+                    String::from_utf8_lossy(&rest).into_owned(),
+                ));
             }
             other => panic!("unexpected RFB client message type {other}"),
         }
@@ -351,6 +355,13 @@ fn vnc_session_manager_connects_forwards_input_and_clipboard() {
     assert_eq!((frame.0, frame.1), (640, 480));
     assert_eq!(frame.2[..4], [255, 0, 0, 255]);
     assert_eq!(frame.2.len(), 640 * 480 * 4);
+
+    assert!(mgr.send_clipboard_text(id, "from phone".into()).is_ok());
+    assert_eq!(
+        recv_report(&reports, Duration::from_secs(5)),
+        ServerReport::CutText("from phone".into())
+    );
+    assert!(mgr.send_clipboard_text(999, "missing".into()).is_err());
 
     assert!(mgr.close_session(id));
     assert!(!mgr.close_session(id));

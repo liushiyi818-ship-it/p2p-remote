@@ -2154,6 +2154,39 @@ class RustLibWire implements BaseWire {
   late final _wire__crate__SessionManager_new =
       _wire__crate__SessionManager_newPtr.asFunction<void Function(int)>();
 
+  void wire__crate__SessionManager_send_clipboard_text(
+    int port_,
+    int that,
+    int session_id,
+    ffi.Pointer<wire_cst_list_prim_u_8_strict> text,
+  ) {
+    return _wire__crate__SessionManager_send_clipboard_text(
+      port_,
+      that,
+      session_id,
+      text,
+    );
+  }
+
+  late final _wire__crate__SessionManager_send_clipboard_textPtr = _lookup<
+      ffi.NativeFunction<
+          ffi.Void Function(
+            ffi.Int64,
+            ffi.UintPtr,
+            ffi.Uint64,
+            ffi.Pointer<wire_cst_list_prim_u_8_strict>,
+          )>>(
+    'frbgen_p2p_remote_flutter_wire__crate__SessionManager_send_clipboard_text',
+  );
+  late final _wire__crate__SessionManager_send_clipboard_text =
+      _wire__crate__SessionManager_send_clipboard_textPtr.asFunction<
+          void Function(
+            int,
+            int,
+            int,
+            ffi.Pointer<wire_cst_list_prim_u_8_strict>,
+          )>();
+
   void wire__crate__SessionManager_send_input(
     int port_,
     int that,

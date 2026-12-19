@@ -450,6 +450,22 @@ impl SessionManager {
         Ok(rec.last_input_count)
     }
 
+    /// 发送本地剪贴板文本到远端（RDP CLIPRDR / VNC ClientCutText）。
+    pub fn send_clipboard_text(&self, session_id: u64, text: String) -> FfiResult<()> {
+        let guard = self.inner.lock().expect("session manager poisoned");
+        let rec = guard
+            .sessions
+            .get(&session_id)
+            .ok_or_else(|| CoreError::Protocol(format!("unknown session_id={session_id}")))?;
+        let control = rec.control.as_ref().ok_or_else(|| {
+            CoreError::Protocol(format!(
+                "session {session_id} does not support clipboard sync"
+            ))
+        })?;
+        control.send(transport::SessionCommand::ClipboardText(text));
+        Ok(())
+    }
+
     /// 查询会话快照。
     pub fn snapshot(&self, session_id: u64) -> FfiResult<SessionSnapshot> {
         let guard = self.inner.lock().expect("session manager poisoned");

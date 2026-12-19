@@ -386,6 +386,14 @@ class FrbPrFfiBridge implements PrFfiBridge {
   }
 
   @override
+  Future<void> sendClipboardText(int sessionId, String text) async {
+    await _sessions.sendClipboardText(
+      sessionId: BigInt.from(sessionId),
+      text: text,
+    );
+  }
+
+  @override
   Future<void> closeSession(int sessionId) async {
     await _sessions.closeSession(sessionId: BigInt.from(sessionId));
   }

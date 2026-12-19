@@ -1,6 +1,6 @@
-# apps/flutter（Windows & Android 客户端）
+# apps/flutter（Android 控制端客户端）
 
-p2p-remote 的 Flutter 客户端，通过 `flutter_rust_bridge` 2.13.0 接入 `crates/pr-ffi`。已使用 `flutter create --platforms=windows,android` 生成原生平台脚手架（`windows/`、`android/`）。
+p2p-remote 的 Flutter 控制端客户端，仅面向 **Android 控制端** 交付，通过 `flutter_rust_bridge` 2.13.0 接入 `crates/pr-ffi`。Windows 作为零安装被控端，不需要安装控制端客户端；`windows/` 目录仅保留为本机开发/Widget/FFI 测试载体，不属于交付范围。
 
 ## 目录
 
@@ -10,35 +10,29 @@ p2p-remote 的 Flutter 客户端，通过 `flutter_rust_bridge` 2.13.0 接入 `c
 - `lib/src/bridge/generated/`：FRB 生成的 Dart 绑定与 freezed 模型。
 - `lib/src/ui/`：设备库（启动时从 `DeviceStore` 恢复，添加/扫描/删除后自动保存）、远程会话（连接前凭据/TLS 指纹对话框，仅驻留内存；轮询 `drainSessionEvents` 与 `listSnapshots` 显示连接状态、断开原因与桌面尺寸；收到 `HostCertificate` 时经 `verifyAndConfirmHostTrust` 弹窗确认后以确认指纹重连、拒绝则断开；收到 `AudioPcm`/`AudioVolume`/`AudioClose` 时依次写入 `AudioPlayerHandle`，销毁时关闭）、P2P 连接、SSH 终端占位、设置页与 TOFU 弹窗。
 - `test/`：Mock/Widget 单测与真实 Rust FFI 集成测试（动态库不存在时自动跳过）。
-- `windows/runner/CMakeLists.txt`：Windows 构建时自动执行 `cargo build --release -p pr-ffi`，并把 `pr_ffi.dll` 复制到 runner 可执行文件同目录。
+- `windows/runner/CMakeLists.txt`：仅本机测试载体；Windows 构建时自动执行 `cargo build --release -p pr-ffi` 并复制 `pr_ffi.dll`，不用于交付 Windows 客户端。
 
 ## 构建与运行
 
-### Windows
-
-前置：Visual Studio 的“使用 C++ 的桌面开发”工作负载、CMake、Rust 工具链，以及 Windows“开发者模式”（`flutter pub get` 构建插件需要符号链接支持；未开启时 `path_provider` 插件同步会以退出码 1 结束）。
-
-```bash
-cd apps/flutter
-flutter pub get
-flutter run -d windows
-```
-
-- CMake 会自动构建并复制 `pr_ffi.dll`；也可手动执行 `cargo build --release -p pr-ffi`（输出在工作区 `target/release/pr_ffi.dll`）。
-- 运行期动态库查找顺序：`PR_FFI_LIBRARY_PATH` 环境变量 → 可执行文件同目录 → 工作区 `target/release` → 系统搜索路径。
-- 设备库默认持久化到 `path_provider` 的应用支持目录下 `devices.json`（仅非凭据配置，Rust `DeviceStore` 读写）；主机公钥指纹保存在同目录 `known_hosts.json`（Rust `KnownHostsStore` 读写）。`FrbPrFfiBridge.initialize(deviceStorePath: ..., knownHostsPath: ...)` 可覆盖路径供测试使用。
-
-### Android
+### Android（交付目标）
 
 前置：Android SDK/NDK 与 `cargo-ndk`。将 `libpr_ffi.so` 生成到 `android/app/src/main/jniLibs/<abi>/`：
 
 ```bash
 cargo ndk -t arm64-v8a -t x86_64 -o apps/flutter/android/app/src/main/jniLibs build --release -p pr-ffi
 cd apps/flutter
+flutter pub get
 flutter run -d <device>
 ```
 
 Android 侧还需在 embedding 中注册 `JNIEnv*`（`prdesk_android_bind_jni_env`）并接入 MediaCodec 硬解，当前尚未实机验证。
+
+### 本机测试载体（非交付）
+
+`windows/` 目录仅用于开发机运行 `flutter test` / Rust FFI 集成测试（`flutter test` 使用工作区 `target/release/pr_ffi.dll`，可用 `cargo build --release -p pr-ffi` 生成）；不需要构建 Windows 客户端，也不属于产品交付物。
+
+- 运行期动态库查找顺序：`PR_FFI_LIBRARY_PATH` 环境变量 → 可执行文件同目录 → 工作区 `target/release` → 系统搜索路径。
+- 设备库默认持久化到 `path_provider` 的应用支持目录下 `devices.json`（仅非凭据配置，Rust `DeviceStore` 读写）；主机公钥指纹保存在同目录 `known_hosts.json`（Rust `KnownHostsStore` 读写）。`FrbPrFfiBridge.initialize(deviceStorePath: ..., knownHostsPath: ...)` 可覆盖路径供测试使用。
 
 ## 已生成的 flutter_rust_bridge 绑定
 
@@ -75,4 +69,4 @@ flutter analyze
 flutter test
 ```
 
-当前已通过：`flutter analyze` 无 error（仅生成代码/Flutter 3.50 弃用提示）；`flutter test` 19/19 通过（18 个 Mock/Widget 测试 + 1 个真实 Rust FFI 集成测试，覆盖 `SessionManager` 真实 RDP/VNC 传输事件（不可达端口返回 `Disconnected`）、内存态密码/证书指纹透传、`SessionPage` 凭据对话框、状态轮询与音频事件播放/销毁关闭、`SessionEvent::Frame` 帧缓冲事件经 `decodeImageFromPixels` 解码为 `RawImage` 渲染、硬件键盘转发（含 Ctrl+C 逻辑键标签兜底）、滚轮转发与“发送文本”输入法对话框（RDP unicode keysym）、`keysym` 映射辅助函数、主机证书 TOFU 确认后携带固定指纹重连与拒绝断开、P2P 错误透传、`DeviceStore` 持久化、TOFU `known_hosts` 校验/固定/轮换、音频后端查询与音频播放器契约生命周期；需先构建 `target/release/pr_ffi.dll`，否则自动跳过）。Rust 侧真实传输回环测试位于 `crates/pr-ffi/tests/transport_live.rs`（手写 RFB 3.8 服务端，含 VNC RSA-AES 主机公钥与 VeNCrypt TLS 证书未固定时的 `HostCertificate` TOFU 探测、指纹不匹配拒绝与确认后带引脚重连）与 `rdp_transport_live.rs`（进程内 ironrdp-server TLS+NLA，含未固定指纹时的 `HostCertificate` TOFU 探测与确认后带引脚重连）。若 Flutter SDK 位于非 ASCII 路径，`flutter test` 的 impellerc 着色器编译可能因路径编码失败，可将 SDK 通过目录联接挂到 ASCII 路径后再运行。
+当前已通过：`flutter analyze` 无 error（仅生成代码/Flutter 3.50 弃用提示）；`flutter test` 20/20 通过（19 个 Mock/Widget 测试 + 1 个真实 Rust FFI 集成测试，覆盖 `SessionManager` 真实 RDP/VNC 传输事件（不可达端口返回 `Disconnected`）、内存态密码/证书指纹透传、`SessionPage` 凭据对话框、状态轮询与音频事件播放/销毁关闭、`SessionEvent::Frame` 帧缓冲事件经 `decodeImageFromPixels` 解码为 `RawImage` 渲染、硬件键盘转发（含 Ctrl+C 逻辑键标签兜底）、滚轮转发与“发送文本”输入法对话框（RDP unicode keysym）、`keysym` 映射辅助函数、剪贴板同步（远端文本写入本机剪贴板、本地剪贴板经 `sendClipboardText` 发送到远端、空剪贴板提示）、主机证书 TOFU 确认后携带固定指纹重连与拒绝断开、P2P 错误透传、`DeviceStore` 持久化、TOFU `known_hosts` 校验/固定/轮换、音频后端查询与音频播放器契约生命周期；需先构建 `target/release/pr_ffi.dll`，否则自动跳过）。Rust 侧真实传输回环测试位于 `crates/pr-ffi/tests/transport_live.rs`（手写 RFB 3.8 服务端，含 VNC RSA-AES 主机公钥与 VeNCrypt TLS 证书未固定时的 `HostCertificate` TOFU 探测、指纹不匹配拒绝与确认后带引脚重连）与 `rdp_transport_live.rs`（进程内 ironrdp-server TLS+NLA，含未固定指纹时的 `HostCertificate` TOFU 探测与确认后带引脚重连）。若 Flutter SDK 位于非 ASCII 路径，`flutter test` 的 impellerc 着色器编译可能因路径编码失败，可将 SDK 通过目录联接挂到 ASCII 路径后再运行。

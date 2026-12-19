@@ -144,6 +144,10 @@ abstract class SessionManager implements RustOpaqueInterface {
   static Future<SessionManager> newInstance() =>
       RustLib.instance.api.crateSessionManagerNew();
 
+  /// 发送本地剪贴板文本到远端（RDP CLIPRDR / VNC ClientCutText）。
+  Future<void> sendClipboardText(
+      {required BigInt sessionId, required String text});
+
   /// 投递统一输入事件（触控板/直触/键盘均已映射为 `InputEvent`）。
   Future<BigInt> sendInput(
       {required BigInt sessionId, required InputEvent event});
