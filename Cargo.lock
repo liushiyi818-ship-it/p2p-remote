@@ -2988,9 +2988,13 @@ dependencies = [
  "pr-rdp",
  "pr-ssh",
  "pr-vnc",
+ "rand 0.8.8",
+ "rsa 0.9.10",
+ "rustls",
  "serde",
  "serde_json",
  "tokio",
+ "tokio-rustls",
 ]
 
 [[package]]

@@ -636,7 +636,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for VncRsaAesTransport<S> {
 pub(crate) async fn authenticate_rsa_aes<S, F>(
     mut stream: S,
     params: RsaAesParams,
-    credentials: &VncCredentials,
+    credentials: Option<&VncCredentials>,
     verify_host_key: F,
 ) -> Result<VncRsaAesTransport<S>>
 where
@@ -645,6 +645,8 @@ where
 {
     let server_key = read_rsa_aes_server_key(&mut stream).await?;
     verify_host_key(&server_key)?;
+    let credentials = credentials
+        .ok_or_else(|| CoreError::Auth("RSA-AES authentication requires credentials".into()))?;
 
     let key_bytes_len = server_key.modulus.len();
     let key_bits = server_key.key_bits;
@@ -1156,7 +1158,7 @@ mod tests {
 
             let params = RsaAesParams::for_security_type(VncSecurityType::RsaAes).unwrap();
             let credentials = VncCredentials::new("alice", "secret");
-            let err = match authenticate_rsa_aes(&mut client, params, &credentials, |key| {
+            let err = match authenticate_rsa_aes(&mut client, params, Some(&credentials), |key| {
                 assert_eq!(key.key_bits(), 1024);
                 Err(CoreError::Protocol("host key not trusted".into()))
             })
@@ -1239,7 +1241,9 @@ mod tests {
 
             let credentials = VncCredentials::new("alice", "secret");
             let err =
-                match authenticate_rsa_aes(&mut client, params, &credentials, |_| Ok(())).await {
+                match authenticate_rsa_aes(&mut client, params, Some(&credentials), |_| Ok(()))
+                    .await
+                {
                     Ok(_) => panic!("server hash mismatch must fail the handshake"),
                     Err(err) => err,
                 };

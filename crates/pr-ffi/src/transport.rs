@@ -11,8 +11,8 @@ use pr_rdp::{
     RdpSessionEvent,
 };
 use pr_vnc::{
-    encode_framebuffer_update_request, encode_input_event, RsaAesServerKey, VncAuthConfig,
-    VncConfig, VncEvent, VncTcpClient, VncTlsConfig,
+    encode_framebuffer_update_request, encode_input_event, probe_vencrypt_tls_certificate,
+    RsaAesServerKey, VncAuthConfig, VncConfig, VncEvent, VncTcpClient, VncTlsConfig,
 };
 use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
@@ -351,6 +351,8 @@ async fn run_rdp(
     }
 }
 
+type ProbedRsaHostKey = (Vec<u8>, String);
+
 enum VncDriverEvent {
     Clipboard(String),
     Resized { width: u16, height: u16 },
@@ -367,26 +369,27 @@ async fn run_vnc(
     let mut vnc = VncConfig::lan_default(&config.host);
     vnc.port = config.port;
 
+    let mut tls_pins = Vec::with_capacity(config.tls_cert_sha256_pins.len());
+    for raw in &config.tls_cert_sha256_pins {
+        match hex::parse_sha256(raw) {
+            Ok(pin) => tls_pins.push(pin),
+            Err(message) => {
+                mark_disconnected(
+                    &inner,
+                    id,
+                    format!("invalid VNC TLS certificate pin: {message}"),
+                );
+                return;
+            }
+        }
+    }
+
     let mut auth = match resolve_secret(password, &["PR_VNC_PASSWORD", "VNC_PASSWORD"]) {
         Some(password) => VncAuthConfig::password(password),
         None => VncAuthConfig::no_credentials(),
     };
-    if !config.tls_cert_sha256_pins.is_empty() {
-        let mut pins = Vec::with_capacity(config.tls_cert_sha256_pins.len());
-        for raw in &config.tls_cert_sha256_pins {
-            match hex::parse_sha256(raw) {
-                Ok(pin) => pins.push(pin),
-                Err(message) => {
-                    mark_disconnected(
-                        &inner,
-                        id,
-                        format!("invalid VNC TLS certificate pin: {message}"),
-                    );
-                    return;
-                }
-            }
-        }
-        auth = auth.with_tls(VncTlsConfig::pinned_sha256(pins));
+    if !tls_pins.is_empty() {
+        auth = auth.with_tls(VncTlsConfig::pinned_sha256(tls_pins.clone()));
     }
 
     let rsa_pin = match resolve_pin_env(&["PR_VNC_RSA_HOST_KEY_SHA256", "VNC_RSA_HOST_KEY_SHA256"])
@@ -401,6 +404,15 @@ async fn run_vnc(
             return;
         }
     };
+    let mut pin_candidates: Vec<String> = tls_pins.iter().map(|pin| hex::hex_bytes(pin)).collect();
+    if let Some(pin) = rsa_pin {
+        if !pin_candidates
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(&pin))
+        {
+            pin_candidates.push(pin);
+        }
+    }
 
     let addr = match resolve_addr(&config.host, config.port).await {
         Ok(addr) => addr,
@@ -416,36 +428,105 @@ async fn run_vnc(
             return;
         }
     };
+    let probed_rsa: Arc<Mutex<Option<ProbedRsaHostKey>>> = Arc::new(Mutex::new(None));
+    let rsa_candidates = pin_candidates.clone();
+    let probed_rsa_cb = Arc::clone(&probed_rsa);
     let verify_rsa = move |key: &RsaAesServerKey| -> pr_core::Result<()> {
         let actual = key.fingerprint_sha256_hex();
-        match rsa_pin.as_deref() {
-            Some(expected) if expected.eq_ignore_ascii_case(&actual) => Ok(()),
-            Some(expected) => Err(CoreError::Auth(format!(
-                "VNC RSA-AES host key fingerprint mismatch: pinned {expected}, server {actual}"
-            ))),
-            None => Err(CoreError::Auth(format!(
-                "VNC RSA-AES host key pin required (set PR_VNC_RSA_HOST_KEY_SHA256); server fingerprint {actual}"
-            ))),
+        if let Ok(mut guard) = probed_rsa_cb.lock() {
+            *guard = Some((key.key_bytes(), actual.clone()));
+        }
+        if rsa_candidates.is_empty() {
+            return Err(CoreError::Auth(format!(
+                "VNC RSA-AES host key is not trusted; confirm host fingerprint {actual}"
+            )));
+        }
+        if rsa_candidates
+            .iter()
+            .any(|expected| expected.eq_ignore_ascii_case(&actual))
+        {
+            Ok(())
+        } else {
+            Err(CoreError::Auth(format!(
+                "VNC RSA-AES host key fingerprint mismatch: pinned {}, server {actual}",
+                rsa_candidates.join(", ")
+            )))
         }
     };
 
-    let client =
-        match VncTcpClient::connect_with_timeout(addr, vnc, &auth, verify_rsa, CONNECT_TIMEOUT)
-            .await
-        {
-            Ok(client) => client,
-            Err(err) => {
-                mark_disconnected(
-                    &inner,
-                    id,
-                    format!(
-                        "VNC connection to {}:{} failed: {err}",
-                        config.host, config.port
-                    ),
+    let client = match VncTcpClient::connect_with_timeout(
+        addr,
+        vnc,
+        &auth,
+        verify_rsa,
+        CONNECT_TIMEOUT,
+    )
+    .await
+    {
+        Ok(client) => client,
+        Err(err) => {
+            if pin_candidates.is_empty() {
+                let probed = probed_rsa.lock().ok().and_then(|guard| guard.clone());
+                if let Some((key_bytes, fingerprint)) = probed {
+                    push_event(
+                        &inner,
+                        id,
+                        SessionEvent::HostCertificate {
+                            certificate_der: key_bytes,
+                            fingerprint_sha256: fingerprint.clone(),
+                        },
+                    );
+                    mark_disconnected(
+                            &inner,
+                            id,
+                            format!(
+                                "VNC RSA-AES host key is not trusted; confirm host fingerprint {fingerprint} to continue"
+                            ),
+                        );
+                    return;
+                }
+                let tls_trust_failed = matches!(
+                    &err,
+                    CoreError::Auth(message)
+                        if message.contains("VeNCrypt TLS handshake failed")
+                            || message.contains("no trusted system root certificates")
                 );
-                return;
+                if tls_trust_failed {
+                    if let Ok(probed) =
+                        probe_vencrypt_tls_certificate(&config.host, config.port, CONNECT_TIMEOUT)
+                            .await
+                    {
+                        let fingerprint = probed.fingerprint_sha256;
+                        push_event(
+                            &inner,
+                            id,
+                            SessionEvent::HostCertificate {
+                                certificate_der: probed.certificate_der,
+                                fingerprint_sha256: fingerprint.clone(),
+                            },
+                        );
+                        mark_disconnected(
+                                &inner,
+                                id,
+                                format!(
+                                    "VNC TLS certificate is not trusted; confirm host fingerprint {fingerprint} to continue"
+                                ),
+                            );
+                        return;
+                    }
+                }
             }
-        };
+            mark_disconnected(
+                &inner,
+                id,
+                format!(
+                    "VNC connection to {}:{} failed: {err}",
+                    config.host, config.port
+                ),
+            );
+            return;
+        }
+    };
     drop(auth);
 
     let (width, height) = {
@@ -594,7 +675,7 @@ mod hex {
         Ok(out)
     }
 
-    fn hex_bytes(bytes: &[u8]) -> String {
+    pub(super) fn hex_bytes(bytes: &[u8]) -> String {
         let mut out = String::with_capacity(bytes.len() * 2);
         for byte in bytes {
             out.push_str(&format!("{byte:02x}"));

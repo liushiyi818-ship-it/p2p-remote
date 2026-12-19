@@ -91,7 +91,8 @@ pub enum SessionEvent {
         reason: String,
     },
     ClipboardText(String),
-    /// 服务端主机证书（未通过系统信任或尚未固定）：UI 走 TOFU 确认后以 pin 重连。
+    /// 服务端主机证书/公钥（RDP TLS 叶子证书 DER 或 VNC RSA-AES 主机公钥块；
+    /// 未通过系统信任或尚未固定）：UI 走 TOFU 确认后以 pin 重连。
     HostCertificate {
         certificate_der: Vec<u8>,
         fingerprint_sha256: String,

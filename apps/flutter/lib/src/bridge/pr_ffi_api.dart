@@ -78,7 +78,7 @@ final class SessionClipboardText extends SessionEvent {
   final String text;
 }
 
-/// 服务端主机证书（尚未固定/未通过系统信任），需走 TOFU 校验后以指纹重连。
+/// 服务端主机证书/公钥（尚未固定/未通过系统信任），需走 TOFU 校验后以指纹重连。
 final class SessionHostCertificate extends SessionEvent {
   const SessionHostCertificate({
     required this.certificateDer,

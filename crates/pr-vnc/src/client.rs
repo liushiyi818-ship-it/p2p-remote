@@ -253,12 +253,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> VncClient<S> {
             | VncSecurityType::RsaAes256NoEncrypt => {
                 let params = RsaAesParams::for_security_type(selected)
                     .expect("RSA-AES security type has params");
-                let credentials = auth
-                    .credentials
-                    .as_ref()
-                    .ok_or_else(|| CoreError::Auth(format!("{selected:?} requires credentials")))?;
-                let rsa_transport =
-                    authenticate_rsa_aes(stream, params, credentials, verify_rsa_host_key).await?;
+                let rsa_transport = authenticate_rsa_aes(
+                    stream,
+                    params,
+                    auth.credentials.as_ref(),
+                    verify_rsa_host_key,
+                )
+                .await?;
                 let mut transport = match rsa_transport {
                     VncRsaAesTransport::Plain(stream) => VncClientTransport::Plain(stream),
                     VncRsaAesTransport::Encrypted(stream) => VncClientTransport::RsaAes(stream),

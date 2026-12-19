@@ -77,7 +77,7 @@ pub struct FfiConnectConfig {
     pub width: u32,
     pub height: u32,
     pub refresh_hz: u16,
-    /// 主机 TLS 证书 SHA-256 固定指纹（TOFU 用户确认后由调用方传入，不落盘）。
+    /// 主机 TLS 证书 / VNC RSA-AES 主机公钥的 SHA-256 固定指纹（TOFU 用户确认后由调用方传入，不落盘）。
     #[serde(default)]
     pub tls_cert_sha256_pins: Vec<String>,
 }

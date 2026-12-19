@@ -2,8 +2,9 @@
 
 use std::fmt;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use pr_core::{CoreError, Result};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -12,6 +13,7 @@ use rustls::{DigitallySignedStruct, SignatureScheme};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::net::TcpStream;
 
 use crate::tight;
 
@@ -382,6 +384,156 @@ where
     })
 }
 
+/// 探测得到的 VeNCrypt TLS 服务端叶子证书及其 SHA-256 指纹。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VncProbedCertificate {
+    pub certificate_der: Vec<u8>,
+    pub fingerprint_sha256: String,
+}
+
+#[derive(Debug)]
+struct CapturingCertVerifier {
+    captured: Arc<Mutex<Option<Vec<u8>>>>,
+    algorithms: rustls::crypto::WebPkiSupportedAlgorithms,
+}
+
+impl ServerCertVerifier for CapturingCertVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> std::result::Result<ServerCertVerified, rustls::Error> {
+        if let Ok(mut guard) = self.captured.lock() {
+            *guard = Some(end_entity.as_ref().to_vec());
+        }
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.algorithms)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.algorithms.supported_schemes()
+    }
+}
+
+/// 探测 VeNCrypt TLS 服务端叶子证书（不发送任何凭据或后续协议数据）。
+///
+/// 仅用于未固定指纹、TLS 校验失败后的 TOFU 确认；调用方确认指纹后应把该指纹
+/// 传入 `VncTlsConfig::pinned_sha256` 重连。
+pub async fn probe_vencrypt_tls_certificate(
+    host: &str,
+    port: u16,
+    timeout: Duration,
+) -> Result<VncProbedCertificate> {
+    tokio::time::timeout(timeout, async move {
+        let stream = TcpStream::connect((host, port)).await.map_err(|e| {
+            CoreError::Io(format!(
+                "VeNCrypt TLS certificate probe TCP connect to {host}:{port} failed: {e}"
+            ))
+        })?;
+        let _ = stream.set_nodelay(true);
+        probe_vencrypt_tls_stream(stream, host).await
+    })
+    .await
+    .map_err(|_| {
+        CoreError::Protocol(format!(
+            "VeNCrypt TLS certificate probe to {host}:{port} timed out after {}s",
+            timeout.as_secs()
+        ))
+    })?
+}
+
+async fn probe_vencrypt_tls_stream<S>(mut stream: S, host: &str) -> Result<VncProbedCertificate>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut config = crate::VncConfig::lan_default(host);
+    config.preferred_security = vec![crate::VncSecurityType::VeNCrypt];
+    let security = crate::negotiate_rfb_3_8(&mut stream, &config.preferred_security).await?;
+    if security != crate::VncSecurityType::VeNCrypt {
+        return Err(CoreError::Protocol(format!(
+            "VeNCrypt TLS certificate probe expected VeNCrypt, server selected {security:?}"
+        )));
+    }
+    let subtype = negotiate_vencrypt(&mut stream, &config.preferred_vencrypt_subtypes).await?;
+    if !subtype.is_tls() {
+        return Err(CoreError::Protocol(format!(
+            "VeNCrypt TLS certificate probe expected a TLS subtype, server selected {subtype:?}"
+        )));
+    }
+
+    let ready = stream.read_u8().await?;
+    if ready == 0 {
+        return Err(CoreError::Protocol(
+            "VeNCrypt server failed to initialize TLS session".into(),
+        ));
+    }
+
+    let provider = ring_crypto_provider();
+    let captured = Arc::new(Mutex::new(None::<Vec<u8>>));
+    let verifier = CapturingCertVerifier {
+        captured: Arc::clone(&captured),
+        algorithms: provider.signature_verification_algorithms,
+    };
+    let client_config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| CoreError::Protocol(format!("VeNCrypt TLS setup failed: {e}")))?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(verifier))
+        .with_no_client_auth();
+    let name = ServerName::try_from(host.to_owned()).map_err(|e| {
+        CoreError::Protocol(format!("invalid VeNCrypt TLS server name {host:?}: {e}"))
+    })?;
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(client_config));
+    let tls = connector.connect(name, stream).await.map_err(|e| {
+        CoreError::Protocol(format!(
+            "VeNCrypt TLS certificate probe to {host} failed: {e}"
+        ))
+    })?;
+    let certificate_der = tls
+        .get_ref()
+        .1
+        .peer_certificates()
+        .and_then(|certs| certs.first())
+        .map(|cert| cert.as_ref().to_vec())
+        .or_else(|| captured.lock().ok().and_then(|guard| guard.clone()))
+        .ok_or_else(|| {
+            CoreError::Protocol("VeNCrypt TLS handshake returned no certificate".into())
+        })?;
+    let fingerprint_sha256 = hex_lower(&certificate_sha256(&certificate_der));
+    Ok(VncProbedCertificate {
+        certificate_der,
+        fingerprint_sha256,
+    })
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
 /// VeNCrypt 握手完成后的传输层（明文 `Plain` 或 TLS）。
 pub enum VncTransport<S> {
     Plain(S),
@@ -583,6 +735,49 @@ mod tests {
             let mut pass = [0u8; 6];
             server.read_exact(&mut pass).await.unwrap();
             assert_eq!(&pass, b"s3cret");
+        });
+    }
+
+    #[test]
+    fn vencrypt_tls_certificate_probe_captures_self_signed_leaf() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let (client, mut server) = duplex(8192);
+            let acceptor = test_tls_acceptor();
+            let server_task = tokio::spawn(async move {
+                server.write_all(RFB_VERSION_3_8).await.unwrap();
+                let mut client_version = [0u8; 12];
+                server.read_exact(&mut client_version).await.unwrap();
+                server.write_all(&[1, 19]).await.unwrap();
+                assert_eq!(server.read_u8().await.unwrap(), 19);
+                server.write_all(&[0, 2]).await.unwrap();
+                let mut version = [0u8; 2];
+                server.read_exact(&mut version).await.unwrap();
+                assert_eq!(version, [0, 2]);
+                server.write_u8(0).await.unwrap();
+                server.write_u8(1).await.unwrap();
+                server
+                    .write_u32(VncVeNCryptSubtype::X509Vnc.as_u32())
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    server.read_u32().await.unwrap(),
+                    VncVeNCryptSubtype::X509Vnc.as_u32()
+                );
+                server.write_u8(1).await.unwrap();
+                server.flush().await.unwrap();
+                let _ = acceptor.accept(server).await;
+            });
+
+            let probe = probe_vencrypt_tls_stream(client, "vencrypt-test.local")
+                .await
+                .unwrap();
+            assert_eq!(probe.certificate_der, TEST_CERT_DER);
+            assert_eq!(
+                probe.fingerprint_sha256,
+                hex_lower(&certificate_sha256(TEST_CERT_DER))
+            );
+            server_task.await.unwrap();
         });
     }
 
