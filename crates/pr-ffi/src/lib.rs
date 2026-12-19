@@ -550,6 +550,16 @@ pub unsafe extern "system" fn prdesk_android_bind_jni_env(jni_env: *mut std::ffi
     }
 }
 
+/// `MainActivity.prdeskAndroidBindJniEnv` 的 JNI 导出入口；类名/包名变化时需同步更新符号。
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub unsafe extern "system" fn Java_com_example_p2p_1remote_1flutter_MainActivity_prdeskAndroidBindJniEnv(
+    jni_env: *mut std::ffi::c_void,
+    _this: *mut std::ffi::c_void,
+) -> i32 {
+    unsafe { prdesk_android_bind_jni_env(jni_env) }
+}
+
 /// 跨语言音频播放器：把 RDPSND 解码出的 PCM 按当前音量写入平台默认输出设备。
 pub struct FfiAudioPlayer {
     volume: Mutex<AudioVolume>,

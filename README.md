@@ -88,5 +88,5 @@ RDP_PASSWORD=... cargo run -p prdesk -- rdp-connect 127.0.0.1 --port 13389 -u <�
   1. 在真实 Windows 被控端上运行 `prdesk probe-rdp` / `prdesk rdp-connect` 联调与抓包对照（`pr-pcap` 校准线缆字节序）。
   2. 准备好 Android SDK/NDK 与 `cargo-ndk` 后构建 Android APK（将 `libpr_ffi.so` 放入 `android/app/src/main/jniLibs/<abi>/`），在真实 Windows 被控端 + Android 控制端上联调 RDP 证书 TOFU 确认与重连、键鼠/输入法/剪贴板、画面显示与音频播放（`AudioPcm`/`AudioVolume`/`AudioClose` → `FfiAudioPlayer` → Android AudioTrack）。`windows/` 目录仅作本机 Widget/FFI 测试载体，不构建、不交付 Windows 客户端。Rust FFI 变更后重新运行 `cd apps/flutter && flutter_rust_bridge_codegen generate`（中文路径下 build_runner 自动步骤失败时见 `apps/flutter/README.md`）。
   3. 接入 Android JNI `MediaCodec` 硬解与 `SurfaceTexture` 零拷贝显示（可选优化增量区域/视频编码压缩）。
-  4. 在真实 Windows 11 RDP 被控端与 Android 设备上联调 RDPSND/DVC 音频播放（Android 需先在 embedding 中注册 `JNIEnv*`；Flutter `SessionPage` 已将音频事件接入 `AudioPlayerHandle`，待实机验证）。
+  4. 在真实 Windows 11 RDP 被控端与 Android 设备上联调 RDPSND/DVC 音频播放（`MainActivity.onCreate` 已自动注册 `JNIEnv*`/`JavaVM*`；Flutter `SessionPage` 已将音频事件接入 `AudioPlayerHandle`，待实机验证）。
   5. 在 Windows 被控端 + Android 控制端实机上通过 `FrbPrFfiBridge` 实测 NAT 后的 P2P 公网打洞与中继回退（本机仍缺 Android SDK，尚未实机启动 Android 客户端）。

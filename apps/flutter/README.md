@@ -25,7 +25,7 @@ flutter pub get
 flutter run -d <device>
 ```
 
-Android 侧还需在 embedding 中注册 `JNIEnv*`（`prdesk_android_bind_jni_env`）并接入 MediaCodec 硬解，当前尚未实机验证。
+Android 侧 `MainActivity.onCreate` 已调用 native 方法 `prdeskAndroidBindJniEnv`（Rust 导出 `Java_com_example_p2p_1remote_1flutter_MainActivity_prdeskAndroidBindJniEnv`）注册 `JNIEnv*`/`JavaVM*`，供 `AudioTrack` 使用；若修改包名或类名需同步更新该 JNI 符号。仍需接入 MediaCodec 硬解，当前尚未实机验证。
 
 ### 本机测试载体（非交付）
 
