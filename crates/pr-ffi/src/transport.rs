@@ -267,6 +267,7 @@ fn apply_patch(previous: &mut [u8], width: u16, rect: (usize, usize, usize, usiz
 
 /// 待发送音频 PCM 事件上限（事件数与累计 PCM 字节数双阈值）；
 /// 超出时丢弃最早的 PCM 事件，保留音量/关闭等控制事件。
+/// 同一采样格式的连续 PCM 追加到队尾尚未消费的事件，减少跨 FFI 事件数量。
 const MAX_PENDING_AUDIO_PCM_EVENTS: usize = 128;
 const MAX_PENDING_AUDIO_PCM_BYTES: usize = 512 * 1024;
 
@@ -283,6 +284,25 @@ fn push_audio_pcm(
         return;
     }
     update_record(inner, id, |rec| {
+        if let Some(SessionEvent::AudioPcm {
+            sample_rate: tail_rate,
+            channels: tail_channels,
+            pcm: tail_pcm,
+            ..
+        }) = rec.events.last_mut()
+        {
+            let merged_bytes = tail_pcm
+                .len()
+                .saturating_add(pcm.len())
+                .saturating_mul(std::mem::size_of::<i16>());
+            if *tail_rate == sample_rate
+                && *tail_channels == channels
+                && merged_bytes <= MAX_PENDING_AUDIO_PCM_BYTES
+            {
+                tail_pcm.extend_from_slice(&pcm);
+                return;
+            }
+        }
         let mut pending_count = 0usize;
         let mut pending_bytes = 0usize;
         for event in &rec.events {
@@ -1178,11 +1198,54 @@ mod tests {
     }
 
     #[test]
+    fn audio_pcm_coalesces_consecutive_same_format_chunks() {
+        let (inner, id) = test_state();
+        push_audio_pcm(&inner, id, 48_000, 2, 10, vec![1, 2, 3, 4]);
+        push_audio_pcm(&inner, id, 48_000, 2, 20, vec![5, 6, 7, 8]);
+        push_audio_pcm(&inner, id, 44_100, 2, 30, vec![9, 10]);
+        push_event(&inner, id, SessionEvent::AudioVolume { left: 3, right: 4 });
+        push_audio_pcm(&inner, id, 44_100, 2, 40, vec![11, 12]);
+        push_audio_pcm(&inner, id, 44_100, 2, 50, vec![13, 14]);
+        assert_eq!(
+            drain(&inner, id),
+            vec![
+                SessionEvent::AudioPcm {
+                    sample_rate: 48_000,
+                    channels: 2,
+                    timestamp: 10,
+                    pcm: vec![1, 2, 3, 4, 5, 6, 7, 8],
+                },
+                SessionEvent::AudioPcm {
+                    sample_rate: 44_100,
+                    channels: 2,
+                    timestamp: 30,
+                    pcm: vec![9, 10],
+                },
+                SessionEvent::AudioVolume { left: 3, right: 4 },
+                SessionEvent::AudioPcm {
+                    sample_rate: 44_100,
+                    channels: 2,
+                    timestamp: 40,
+                    pcm: vec![11, 12, 13, 14],
+                },
+            ]
+        );
+    }
+
+    #[test]
     fn audio_pcm_backpressure_drops_oldest_and_keeps_control_events() {
         let (inner, id) = test_state();
         push_event(&inner, id, SessionEvent::AudioVolume { left: 1, right: 2 });
         for step in 0..MAX_PENDING_AUDIO_PCM_EVENTS + 5 {
-            push_audio_pcm(&inner, id, 48_000, 2, step as u32, vec![step as i16; 8]);
+            // 交替采样率，避免相邻 PCM 被合并，确保命中事件数阈值。
+            push_audio_pcm(
+                &inner,
+                id,
+                48_000 + step as u32 % 2,
+                2,
+                step as u32,
+                vec![step as i16; 8],
+            );
             if step == 10 {
                 push_event(&inner, id, SessionEvent::AudioClose);
             }
@@ -1228,10 +1291,19 @@ mod tests {
                 _ => None,
             })
             .collect();
-        let expected_chunks = MAX_PENDING_AUDIO_PCM_BYTES / (16_384 * 2);
-        assert_eq!(timestamps.len(), expected_chunks);
-        assert_eq!(timestamps.first(), Some(&(32 - expected_chunks as u32)));
-        assert_eq!(timestamps.last(), Some(&31));
+        let chunks_per_event = MAX_PENDING_AUDIO_PCM_BYTES / (16_384 * std::mem::size_of::<i16>());
+        // 32 个同格式块合并到单事件字节上限后触发淘汰，只保留最后满额的一段。
+        assert_eq!(timestamps, vec![(32 - chunks_per_event) as u32]);
+        assert_eq!(
+            events.len(),
+            1,
+            "backpressured audio should keep a single merged event"
+        );
+        assert!(matches!(
+            events.first(),
+            Some(SessionEvent::AudioPcm { pcm, .. })
+                if pcm.len() == chunks_per_event * 16_384
+        ));
         let total_bytes: usize = events
             .iter()
             .map(|event| match event {
@@ -1239,6 +1311,6 @@ mod tests {
                 _ => 0,
             })
             .sum();
-        assert!(total_bytes <= MAX_PENDING_AUDIO_PCM_BYTES);
+        assert_eq!(total_bytes, MAX_PENDING_AUDIO_PCM_BYTES);
     }
 }
