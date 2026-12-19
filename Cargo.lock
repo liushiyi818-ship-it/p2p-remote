@@ -2976,6 +2976,7 @@ name = "pr-ffi"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "bytes",
  "flutter_rust_bridge",
  "ironrdp-server",
  "pr-apple",

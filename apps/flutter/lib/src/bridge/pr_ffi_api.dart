@@ -1,3 +1,5 @@
+import 'dart:typed_data';
+
 import 'package:crypto/crypto.dart';
 
 import '../models/device.dart';
@@ -115,6 +117,19 @@ final class SessionAudioVolume extends SessionEvent {
 /// 服务端关闭音频输出流。
 final class SessionAudioClose extends SessionEvent {
   const SessionAudioClose();
+}
+
+/// 远端帧缓冲快照（RGBA8，每像素 4 字节 `R, G, B, A`，按行紧密排列）。
+final class SessionFrame extends SessionEvent {
+  const SessionFrame({
+    required this.width,
+    required this.height,
+    required this.rgba,
+  });
+
+  final int width;
+  final int height;
+  final Uint8List rgba;
 }
 
 /// 主机公钥 TOFU 校验结果，与 Rust `pr_ffi::FfiHostTrustResult` 对应。
@@ -255,6 +270,12 @@ class MockPrFfiBridge implements PrFfiBridge {
 
   /// 测试辅助：记录通过 [openAudioPlayer] 打开的 Mock 音频播放器。
   final List<MockAudioPlayer> openedAudioPlayers = [];
+
+  /// 测试辅助：记录 `sendKey` 转发的按键事件。
+  final List<({int sessionId, int keysym, bool pressed})> sentKeys = [];
+
+  /// 测试辅助：记录 `sendScroll` 转发的滚轮事件。
+  final List<({int sessionId, int dx, int dy})> sentScrolls = [];
 
   @override
   Future<List<DiscoveredDevice>> discoverLanDevices(
@@ -498,11 +519,15 @@ class MockPrFfiBridge implements PrFfiBridge {
   ) async {}
 
   @override
-  Future<void> sendScroll(int sessionId, int dx, int dy) async {}
+  Future<void> sendScroll(int sessionId, int dx, int dy) async {
+    sentScrolls.add((sessionId: sessionId, dx: dx, dy: dy));
+  }
 
   @override
   Future<void> sendKey(
-      int sessionId, int keysym, int keycode, bool pressed) async {}
+      int sessionId, int keysym, int keycode, bool pressed) async {
+    sentKeys.add((sessionId: sessionId, keysym: keysym, pressed: pressed));
+  }
 
   @override
   Future<void> closeSession(int sessionId) async {

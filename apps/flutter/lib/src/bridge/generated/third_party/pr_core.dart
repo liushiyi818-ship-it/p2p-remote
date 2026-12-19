@@ -62,7 +62,8 @@ sealed class SessionEvent with _$SessionEvent {
     String field0,
   ) = SessionEvent_ClipboardText;
 
-  /// 服务端主机证书（未通过系统信任或尚未固定）：UI 走 TOFU 确认后以 pin 重连。
+  /// 服务端主机证书/公钥（RDP TLS 叶子证书 DER 或 VNC RSA-AES 主机公钥块；
+  /// 未通过系统信任或尚未固定）：UI 走 TOFU 确认后以 pin 重连。
   const factory SessionEvent.hostCertificate({
     required Uint8List certificateDer,
     required String fingerprintSha256,
@@ -84,6 +85,13 @@ sealed class SessionEvent with _$SessionEvent {
 
   /// 服务端关闭音频输出流。
   const factory SessionEvent.audioClose() = SessionEvent_AudioClose;
+
+  /// 远端帧缓冲快照（RGBA8，每像素 4 字节 `R, G, B, A`，按行紧密排列）。
+  const factory SessionEvent.frame({
+    required int width,
+    required int height,
+    required Uint8List rgba,
+  }) = SessionEvent_Frame;
 }
 
 /// 目标平台支持的视频编码格式（Android/AMD 优先 H.264 4:2:0）。

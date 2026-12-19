@@ -26,6 +26,7 @@ serde_json.workspace = true
 
 [dev-dependencies]
 async-trait = "0.1"
+bytes.workspace = true
 ironrdp-server = { version = "0.14", default-features = false, features = ["helper", "rustls-ring", "egfx"] }
 rand.workspace = true
 rsa.workspace = true

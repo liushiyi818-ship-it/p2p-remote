@@ -111,4 +111,10 @@ pub enum SessionEvent {
     },
     /// 服务端关闭音频输出流。
     AudioClose,
+    /// 远端帧缓冲快照（RGBA8，每像素 4 字节 `R, G, B, A`，按行紧密排列）。
+    Frame {
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+    },
 }

@@ -2,16 +2,18 @@
 //! `SessionManager` 的 RDP 后台驱动（证书固定/凭据、进度事件、已连接快照、输入转发与关闭）。
 
 use std::net::SocketAddr;
+use std::num::{NonZeroU16, NonZeroUsize};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use bytes::Bytes;
 use ironrdp_server::{
-    Credentials, DesktopSize, DisplayContext, DisplayUpdate, KeyboardEvent, MouseEvent, RdpServer,
-    RdpServerDisplay, RdpServerDisplayUpdates, RdpServerHandle, RdpServerInputHandler,
-    ServerResult, TlsIdentityCtx,
+    BitmapUpdate, Credentials, DesktopSize, DisplayContext, DisplayUpdate, KeyboardEvent,
+    MouseEvent, PixelFormat, RdpServer, RdpServerDisplay, RdpServerDisplayUpdates, RdpServerHandle,
+    RdpServerInputHandler, ServerResult, TlsIdentityCtx,
 };
 use pr_core::{InputEvent, ProtocolKind, SessionEvent};
 use pr_ffi::{FfiConnectConfig, SessionManager, SessionSnapshot};
@@ -43,15 +45,31 @@ impl RdpServerDisplay for FixedDisplay {
         &mut self,
         _ctx: DisplayContext,
     ) -> ServerResult<Box<dyn RdpServerDisplayUpdates>> {
-        Ok(Box::new(PendingUpdates))
+        Ok(Box::new(PendingUpdates { sent: false }))
     }
 }
 
-struct PendingUpdates;
+struct PendingUpdates {
+    sent: bool,
+}
 
 #[async_trait]
 impl RdpServerDisplayUpdates for PendingUpdates {
     async fn next_update(&mut self) -> ServerResult<Option<DisplayUpdate>> {
+        if !self.sent {
+            self.sent = true;
+            let width = NonZeroU16::new(64).unwrap();
+            let height = NonZeroU16::new(64).unwrap();
+            return Ok(Some(DisplayUpdate::Bitmap(BitmapUpdate {
+                x: 0,
+                y: 0,
+                width,
+                height,
+                format: PixelFormat::ARgb32,
+                data: Bytes::from(vec![0x20u8; 64 * 64 * 4]),
+                stride: NonZeroUsize::new(64 * 4).unwrap(),
+            })));
+        }
         std::future::pending().await
     }
 }
@@ -243,6 +261,39 @@ fn rdp_session_manager_connects_with_pin_and_forwards_input() {
     );
     assert_eq!((snapshot.width, snapshot.height), (1280, 720));
     assert_eq!(snapshot.protocol, ProtocolKind::Rdp);
+
+    let has_frame = |events: &[SessionEvent]| {
+        events.iter().any(|event| {
+            matches!(
+                event,
+                SessionEvent::Frame { width: 1280, height: 720, rgba }
+                    if rgba.len() == 1280 * 720 * 4
+            )
+        })
+    };
+    let events = if has_frame(&events) {
+        events
+    } else {
+        wait_until(&mgr, id, Duration::from_secs(10), |events, _| {
+            has_frame(events)
+        })
+        .0
+    };
+    let frame = events
+        .iter()
+        .rev()
+        .find_map(|event| match event {
+            SessionEvent::Frame {
+                width,
+                height,
+                rgba,
+            } => Some((*width, *height, rgba)),
+            _ => None,
+        })
+        .expect("RDP framebuffer frame event");
+    assert_eq!((frame.0, frame.1), (1280, 720));
+    assert_eq!(frame.2.len(), 1280 * 720 * 4);
+    assert!(frame.2.iter().any(|byte| *byte != 0));
 
     assert_eq!(
         mgr.send_input(id, InputEvent::PointerMove { x: 100, y: 200 })

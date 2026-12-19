@@ -2267,7 +2267,13 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           right: dco_decode_u_16(raw[2]),
         );
       case 8:
-        return SessionEvent_AudioClose();
+        return const SessionEvent_AudioClose();
+      case 9:
+        return SessionEvent_Frame(
+          width: dco_decode_u_32(raw[1]),
+          height: dco_decode_u_32(raw[2]),
+          rgba: dco_decode_list_prim_u_8_strict(raw[3]),
+        );
       default:
         throw Exception("unreachable");
     }
@@ -3078,7 +3084,13 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         var var_right = sse_decode_u_16(deserializer);
         return SessionEvent_AudioVolume(left: var_left, right: var_right);
       case 8:
-        return SessionEvent_AudioClose();
+        return const SessionEvent_AudioClose();
+      case 9:
+        var var_width = sse_decode_u_32(deserializer);
+        var var_height = sse_decode_u_32(deserializer);
+        var var_rgba = sse_decode_list_prim_u_8_strict(deserializer);
+        return SessionEvent_Frame(
+            width: var_width, height: var_height, rgba: var_rgba);
       default:
         throw UnimplementedError('');
     }
@@ -4068,6 +4080,15 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         sse_encode_u_16(right, serializer);
       case SessionEvent_AudioClose():
         sse_encode_i_32(8, serializer);
+      case SessionEvent_Frame(
+          width: final width,
+          height: final height,
+          rgba: final rgba
+        ):
+        sse_encode_i_32(9, serializer);
+        sse_encode_u_32(width, serializer);
+        sse_encode_u_32(height, serializer);
+        sse_encode_list_prim_u_8_strict(rgba, serializer);
     }
   }
 

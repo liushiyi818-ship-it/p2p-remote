@@ -1684,6 +1684,15 @@ const _: fn() = || {
             let _: u16 = right;
         }
         pr_core::SessionEvent::AudioClose => {}
+        pr_core::SessionEvent::Frame {
+            width,
+            height,
+            rgba,
+        } => {
+            let _: u32 = width;
+            let _: u32 = height;
+            let _: Vec<u8> = rgba;
+        }
     }
 };
 
@@ -2475,6 +2484,16 @@ impl SseDecode for pr_core::SessionEvent {
             8 => {
                 return pr_core::SessionEvent::AudioClose;
             }
+            9 => {
+                let mut var_width = <u32>::sse_decode(deserializer);
+                let mut var_height = <u32>::sse_decode(deserializer);
+                let mut var_rgba = <Vec<u8>>::sse_decode(deserializer);
+                return pr_core::SessionEvent::Frame {
+                    width: var_width,
+                    height: var_height,
+                    rgba: var_rgba,
+                };
+            }
             _ => {
                 unimplemented!("");
             }
@@ -3125,6 +3144,17 @@ impl flutter_rust_bridge::IntoDart for FrbWrapper<pr_core::SessionEvent> {
             ]
             .into_dart(),
             pr_core::SessionEvent::AudioClose => [8.into_dart()].into_dart(),
+            pr_core::SessionEvent::Frame {
+                width,
+                height,
+                rgba,
+            } => [
+                9.into_dart(),
+                width.into_into_dart().into_dart(),
+                height.into_into_dart().into_dart(),
+                rgba.into_into_dart().into_dart(),
+            ]
+            .into_dart(),
             _ => {
                 unimplemented!("");
             }
@@ -3787,6 +3817,16 @@ impl SseEncode for pr_core::SessionEvent {
             }
             pr_core::SessionEvent::AudioClose => {
                 <i32>::sse_encode(8, serializer);
+            }
+            pr_core::SessionEvent::Frame {
+                width,
+                height,
+                rgba,
+            } => {
+                <i32>::sse_encode(9, serializer);
+                <u32>::sse_encode(width, serializer);
+                <u32>::sse_encode(height, serializer);
+                <Vec<u8>>::sse_encode(rgba, serializer);
             }
             _ => {
                 unimplemented!("");
@@ -4526,6 +4566,14 @@ mod io {
                     }
                 }
                 8 => pr_core::SessionEvent::AudioClose,
+                9 => {
+                    let ans = unsafe { self.kind.Frame };
+                    pr_core::SessionEvent::Frame {
+                        width: ans.width.cst_decode(),
+                        height: ans.height.cst_decode(),
+                        rgba: ans.rgba.cst_decode(),
+                    }
+                }
                 _ => unreachable!(),
             }
         }
@@ -5832,6 +5880,7 @@ mod io {
         HostCertificate: wire_cst_SessionEvent_HostCertificate,
         AudioPcm: wire_cst_SessionEvent_AudioPcm,
         AudioVolume: wire_cst_SessionEvent_AudioVolume,
+        Frame: wire_cst_SessionEvent_Frame,
         nil__: (),
     }
     #[repr(C)]
@@ -5869,6 +5918,13 @@ mod io {
     pub struct wire_cst_SessionEvent_AudioVolume {
         left: u16,
         right: u16,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct wire_cst_SessionEvent_Frame {
+        width: u32,
+        height: u32,
+        rgba: *mut wire_cst_list_prim_u_8_strict,
     }
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -6346,6 +6402,11 @@ mod web {
                     right: self_.get(2).cst_decode(),
                 },
                 8 => pr_core::SessionEvent::AudioClose,
+                9 => pr_core::SessionEvent::Frame {
+                    width: self_.get(1).cst_decode(),
+                    height: self_.get(2).cst_decode(),
+                    rgba: self_.get(3).cst_decode(),
+                },
                 _ => unreachable!(),
             }
         }

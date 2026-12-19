@@ -326,6 +326,32 @@ fn vnc_session_manager_connects_forwards_input_and_clipboard() {
         }
     );
 
+    let (events, _) = wait_until(&mgr, id, Duration::from_secs(5), |events, _| {
+        events.iter().any(|event| {
+            matches!(
+                event,
+                SessionEvent::Frame { width: 640, height: 480, rgba }
+                    if rgba.len() == 640 * 480 * 4
+                        && rgba[..4] == [255, 0, 0, 255]
+            )
+        })
+    });
+    let frame = events
+        .iter()
+        .rev()
+        .find_map(|event| match event {
+            SessionEvent::Frame {
+                width,
+                height,
+                rgba,
+            } => Some((*width, *height, rgba)),
+            _ => None,
+        })
+        .expect("framebuffer frame event");
+    assert_eq!((frame.0, frame.1), (640, 480));
+    assert_eq!(frame.2[..4], [255, 0, 0, 255]);
+    assert_eq!(frame.2.len(), 640 * 480 * 4);
+
     assert!(mgr.close_session(id));
     assert!(!mgr.close_session(id));
     assert!(mgr.snapshot(id).is_err());

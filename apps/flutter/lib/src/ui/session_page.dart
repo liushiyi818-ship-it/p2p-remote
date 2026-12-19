@@ -1,17 +1,23 @@
 import 'dart:async';
+import 'dart:ui' as ui;
 
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../bridge/pr_ffi_api.dart';
 import '../models/device.dart';
 import 'host_trust_dialog.dart';
+import 'keysym.dart';
 
 /// 远程会话页：
 /// - 连接前收集内存态凭据（密码与可选 TLS 证书指纹，不落盘）并启动真实协议传输
 /// - 轮询内核会话事件与快照（连接/认证/断开原因、远端桌面尺寸变化、主机证书 TOFU）
 /// - 音频事件（PCM/音量/关闭）经 `AudioPlayerHandle` 播放，页面销毁时释放播放器
 /// - 支持 `Texture(textureId: ...)` 零拷贝外部纹理渲染（Windows D3D11 / Android SurfaceTexture）
+/// - 无外部纹理时将 `SessionEvent::Frame` 的 RGBA8 远端帧经 `decodeImageFromPixels` 解码后用 `RawImage` 显示
 /// - 触控板模式 / 直触模式切换与手势坐标转发
+/// - 硬件键盘按键（含修饰键/方向键/功能键）与滚轮转发、软键盘/输入法文本发送
 /// - 动态分辨率切换（`updateDisplay`）
 /// - 粘性修饰键（Ctrl / Alt / Meta / Shift）与方向键工具栏
 class SessionPage extends StatefulWidget {
@@ -47,9 +53,15 @@ class _SessionPageState extends State<SessionPage> {
   AudioPlayerHandle? _audioPlayer;
   SessionHostCertificate? _pendingCertificate;
   bool _handlingCertificate = false;
+  ui.Image? _frameImage;
+  SessionFrame? _pendingFrame;
+  bool _decodingFrame = false;
   bool _trackpadMode = true;
   Offset _cursor = const Offset(960, 540);
   final Set<int> _heldModifiers = {};
+  final FocusNode _keyboardFocus =
+      FocusNode(debugLabel: 'remote-session-keyboard');
+  final Map<PhysicalKeyboardKey, int> _pressedPhysicalKeys = {};
 
   bool get _needsCredentials =>
       widget.device.protocol == ProtocolKind.rdp ||
@@ -98,6 +110,12 @@ class _SessionPageState extends State<SessionPage> {
       if (!mounted) return;
       final list = await widget.bridge.listSnapshots();
       if (!mounted) return;
+      final previousImage = _frameImage;
+      _frameImage = null;
+      _pendingFrame = null;
+      previousImage?.dispose();
+      _pressedPhysicalKeys.clear();
+      _heldModifiers.clear();
       setState(() {
         _sessionId = id;
         _snapshot = list.where((s) => s.sessionId == id).firstOrNull;
@@ -106,7 +124,7 @@ class _SessionPageState extends State<SessionPage> {
       });
       _pollTimer?.cancel();
       _pollTimer = Timer.periodic(
-        const Duration(milliseconds: 250),
+        const Duration(milliseconds: 50),
         (_) => _refreshSession(),
       );
       await _refreshSession();
@@ -142,6 +160,7 @@ class _SessionPageState extends State<SessionPage> {
       var stopPolling = false;
       String? clipboard;
       SessionHostCertificate? hostCertificate;
+      SessionFrame? frame;
       final audioEvents = <SessionEvent>[];
       for (final event in events) {
         switch (event) {
@@ -196,6 +215,8 @@ class _SessionPageState extends State<SessionPage> {
             audioEvents.add(SessionAudioVolume(left: left, right: right));
           case SessionAudioClose():
             audioEvents.add(const SessionAudioClose());
+          case SessionFrame():
+            frame = event;
         }
       }
       if (hostCertificate != null) {
@@ -246,6 +267,9 @@ class _SessionPageState extends State<SessionPage> {
           ),
         );
       }
+      if (frame != null) {
+        _scheduleFrameDecode(frame);
+      }
       if (audioEvents.isNotEmpty) {
         await _applyAudioEvents(audioEvents);
       }
@@ -255,6 +279,53 @@ class _SessionPageState extends State<SessionPage> {
     } finally {
       _refreshing = false;
     }
+  }
+
+  void _scheduleFrameDecode(SessionFrame frame) {
+    _pendingFrame = frame;
+    if (_decodingFrame) return;
+    _decodingFrame = true;
+    unawaited(_drainPendingFrames());
+  }
+
+  Future<void> _drainPendingFrames() async {
+    try {
+      while (mounted) {
+        final frame = _pendingFrame;
+        if (frame == null) return;
+        _pendingFrame = null;
+        final expected = frame.width * frame.height * 4;
+        if (frame.width <= 0 ||
+            frame.height <= 0 ||
+            frame.rgba.length != expected) {
+          continue;
+        }
+        final image = await _decodeFrame(frame);
+        if (!mounted) {
+          image.dispose();
+          return;
+        }
+        final previous = _frameImage;
+        setState(() {
+          _frameImage = image;
+        });
+        previous?.dispose();
+      }
+    } finally {
+      _decodingFrame = false;
+    }
+  }
+
+  Future<ui.Image> _decodeFrame(SessionFrame frame) {
+    final completer = Completer<ui.Image>();
+    ui.decodeImageFromPixels(
+      frame.rgba,
+      frame.width,
+      frame.height,
+      ui.PixelFormat.rgba8888,
+      completer.complete,
+    );
+    return completer.future;
   }
 
   Future<void> _applyAudioEvents(List<SessionEvent> events) async {
@@ -390,10 +461,13 @@ class _SessionPageState extends State<SessionPage> {
     final id = _sessionId;
     final snap = _snapshot;
     if (id == null || snap == null) return;
+    _keyboardFocus.requestFocus();
 
     if (_trackpadMode) {
-      final nx = (_cursor.dx + details.delta.dx * 1.5).clamp(0.0, snap.width - 1.0);
-      final ny = (_cursor.dy + details.delta.dy * 1.5).clamp(0.0, snap.height - 1.0);
+      final nx =
+          (_cursor.dx + details.delta.dx * 1.5).clamp(0.0, snap.width - 1.0);
+      final ny =
+          (_cursor.dy + details.delta.dy * 1.5).clamp(0.0, snap.height - 1.0);
       _cursor = Offset(nx, ny);
     } else {
       final sx = viewport.width <= 1 ? 1.0 : snap.width / viewport.width;
@@ -409,26 +483,96 @@ class _SessionPageState extends State<SessionPage> {
   void _handleTap(int button) {
     final id = _sessionId;
     if (id == null) return;
+    _keyboardFocus.requestFocus();
     final x = _cursor.dx.round();
     final y = _cursor.dy.round();
     widget.bridge.sendPointerButton(id, button, true, x, y);
     widget.bridge.sendPointerButton(id, button, false, x, y);
   }
 
+  void _handlePointerSignal(PointerSignalEvent signal) {
+    if (signal is! PointerScrollEvent) return;
+    final id = _sessionId;
+    if (id == null) return;
+    final dx = signal.scrollDelta.dx.round();
+    final dy = signal.scrollDelta.dy.round();
+    if (dx == 0 && dy == 0) return;
+    widget.bridge.sendScroll(id, dx, dy);
+  }
+
+  KeyEventResult _handleHardwareKeyEvent(FocusNode node, KeyEvent event) {
+    final id = _sessionId;
+    if (id == null) return KeyEventResult.ignored;
+    if (event is KeyDownEvent) {
+      if (_pressedPhysicalKeys.containsKey(event.physicalKey)) {
+        return KeyEventResult.handled;
+      }
+      final keysym = keysymForCharacter(event.character) ??
+          keysymForLogicalKey(event.logicalKey) ??
+          keysymForLogicalKeyLabel(event.logicalKey.keyLabel);
+      if (keysym == null) return KeyEventResult.ignored;
+      _pressedPhysicalKeys[event.physicalKey] = keysym;
+      widget.bridge.sendKey(id, keysym, 0, true);
+      return KeyEventResult.handled;
+    }
+    if (event is KeyRepeatEvent) {
+      return KeyEventResult.handled;
+    }
+    if (event is KeyUpEvent) {
+      final keysym = _pressedPhysicalKeys.remove(event.physicalKey) ??
+          keysymForLogicalKey(event.logicalKey);
+      if (keysym == null) return KeyEventResult.ignored;
+      widget.bridge.sendKey(id, keysym, 0, false);
+      return KeyEventResult.handled;
+    }
+    return KeyEventResult.ignored;
+  }
+
+  Future<void> _openSendTextDialog() async {
+    final text = await showDialog<String>(
+      context: context,
+      builder: (_) => const _SendTextDialog(),
+    );
+    if (!mounted) return;
+    _keyboardFocus.requestFocus();
+    if (text == null || text.isEmpty) return;
+    await _sendLiteralText(text);
+  }
+
+  Future<void> _sendLiteralText(String text) async {
+    final id = _sessionId;
+    if (id == null) return;
+    final unicodeAscii = widget.device.protocol == ProtocolKind.rdp;
+    for (final keysym in textToKeysyms(text, unicodeAscii: unicodeAscii)) {
+      await widget.bridge.sendKey(id, keysym, 0, true);
+      await widget.bridge.sendKey(id, keysym, 0, false);
+    }
+  }
+
   @override
   void dispose() {
     _stopPolling();
     _releaseAllModifiers();
+    final id = _sessionId;
+    if (id != null && _pressedPhysicalKeys.isNotEmpty) {
+      for (final keysym in _pressedPhysicalKeys.values) {
+        widget.bridge.sendKey(id, keysym, 0, false);
+      }
+    }
+    _pressedPhysicalKeys.clear();
+    _keyboardFocus.dispose();
     final player = _audioPlayer;
     _audioPlayer = null;
     if (player != null) {
       unawaited(player.close());
     }
-    final id = _sessionId;
     if (id != null) {
       widget.bridge.detachExternalTexture(id);
       widget.bridge.closeSession(id);
     }
+    _frameImage?.dispose();
+    _frameImage = null;
+    _pendingFrame = null;
     super.dispose();
   }
 
@@ -458,101 +602,158 @@ class _SessionPageState extends State<SessionPage> {
   Widget build(BuildContext context) {
     final snap = _snapshot;
     final textureId = snap?.textureId;
-    return Scaffold(
-      appBar: AppBar(
-        title: Text('${widget.device.name} (${widget.device.host})'),
-        actions: [
-          PopupMenuButton<(int, int)>(
-            tooltip: '切换分辨率',
-            icon: const Icon(Icons.aspect_ratio),
-            onSelected: (res) => _setResolution(res.$1, res.$2),
-            itemBuilder: (_) => const [
-              PopupMenuItem(value: (1280, 720), child: Text('1280 × 720')),
-              PopupMenuItem(value: (1920, 1080), child: Text('1920 × 1080')),
-              PopupMenuItem(value: (2560, 1440), child: Text('2560 × 1440')),
-            ],
-          ),
-          IconButton(
-            tooltip: _trackpadMode ? '切换到直触模式' : '切换到触控板模式',
-            icon: Icon(_trackpadMode ? Icons.touch_app : Icons.mouse),
-            onPressed: () => setState(() => _trackpadMode = !_trackpadMode),
-          ),
-        ],
-      ),
-      body: Column(
-        children: [
-          Expanded(
-            child: LayoutBuilder(
-              builder: (context, constraints) {
-                final viewport = Size(constraints.maxWidth, constraints.maxHeight);
-                return GestureDetector(
-                  behavior: HitTestBehavior.opaque,
-                  onPanUpdate: (d) => _handlePanUpdate(d, viewport),
-                  onTap: () => _handleTap(0),
-                  onSecondaryTap: () => _handleTap(2),
-                  child: Container(
-                    color: Colors.black,
-                    alignment: Alignment.center,
-                    child: textureId != null
-                        ? Texture(textureId: textureId)
-                        : Padding(
-                            padding: const EdgeInsets.all(24),
-                            child: Column(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                Text(
-                                  _status,
-                                  style: const TextStyle(
-                                    color: Colors.white,
-                                    fontSize: 16,
-                                  ),
-                                  textAlign: TextAlign.center,
-                                ),
-                                if (_disconnectReason != null) ...[
-                                  const SizedBox(height: 8),
-                                  SelectableText(
-                                    _disconnectReason!,
-                                    style: const TextStyle(
-                                      color: Colors.redAccent,
-                                    ),
-                                    textAlign: TextAlign.center,
-                                  ),
-                                ],
-                                const SizedBox(height: 12),
-                                Text(
-                                  '外部纹理渲染槽位（session=#$_sessionId · ${snap?.width ?? 1920}x${snap?.height ?? 1080} · ${widget.device.h264Only ? "H.264 4:2:0" : "HEVC"} · ${_trackpadMode ? "触控板模式" : "直触模式"}）',
-                                  style: const TextStyle(color: Colors.white70),
-                                  textAlign: TextAlign.center,
-                                ),
-                              ],
-                            ),
-                          ),
-                  ),
-                );
-              },
+    return Focus(
+      focusNode: _keyboardFocus,
+      autofocus: true,
+      onKeyEvent: _handleHardwareKeyEvent,
+      child: Scaffold(
+        appBar: AppBar(
+          title: Text('${widget.device.name} (${widget.device.host})'),
+          actions: [
+            IconButton(
+              key: const Key('session-send-text'),
+              tooltip: '发送文本（软键盘/输入法）',
+              icon: const Icon(Icons.keyboard),
+              onPressed: _openSendTextDialog,
             ),
-          ),
-          SafeArea(
-            top: false,
-            child: SingleChildScrollView(
-              scrollDirection: Axis.horizontal,
-              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
-              child: Row(
-                children: [
-                  _modifierChip('Esc', 0xFF1B),
-                  _modifierChip('Ctrl', 0xFFE3, sticky: true),
-                  _modifierChip('Alt', 0xFFE9, sticky: true),
-                  _modifierChip('Meta', 0xFFEB, sticky: true),
-                  _modifierChip('Shift', 0xFFE1, sticky: true),
-                  _modifierChip('←', 0xFF51),
-                  _modifierChip('↑', 0xFF52),
-                  _modifierChip('↓', 0xFF54),
-                  _modifierChip('→', 0xFF53),
-                ],
+            PopupMenuButton<(int, int)>(
+              tooltip: '切换分辨率',
+              icon: const Icon(Icons.aspect_ratio),
+              onSelected: (res) => _setResolution(res.$1, res.$2),
+              itemBuilder: (_) => const [
+                PopupMenuItem(value: (1280, 720), child: Text('1280 × 720')),
+                PopupMenuItem(value: (1920, 1080), child: Text('1920 × 1080')),
+                PopupMenuItem(value: (2560, 1440), child: Text('2560 × 1440')),
+              ],
+            ),
+            IconButton(
+              tooltip: _trackpadMode ? '切换到直触模式' : '切换到触控板模式',
+              icon: Icon(_trackpadMode ? Icons.touch_app : Icons.mouse),
+              onPressed: () => setState(() => _trackpadMode = !_trackpadMode),
+            ),
+          ],
+        ),
+        body: Column(
+          children: [
+            Expanded(
+              child: LayoutBuilder(
+                builder: (context, constraints) {
+                  final viewport =
+                      Size(constraints.maxWidth, constraints.maxHeight);
+                  return Listener(
+                    onPointerSignal: _handlePointerSignal,
+                    child: GestureDetector(
+                      behavior: HitTestBehavior.opaque,
+                      onPanUpdate: (d) => _handlePanUpdate(d, viewport),
+                      onTap: () => _handleTap(0),
+                      onSecondaryTap: () => _handleTap(2),
+                      child: Container(
+                        color: Colors.black,
+                        alignment: Alignment.center,
+                        child: textureId != null
+                            ? Texture(textureId: textureId)
+                            : _frameImage != null
+                                ? Stack(
+                                    fit: StackFit.expand,
+                                    children: [
+                                      RawImage(
+                                        image: _frameImage,
+                                        fit: BoxFit.contain,
+                                        filterQuality: FilterQuality.low,
+                                      ),
+                                      if (_disconnectReason != null)
+                                        ColoredBox(
+                                          color: Colors.black54,
+                                          child: Center(
+                                            child: Padding(
+                                              padding: const EdgeInsets.all(24),
+                                              child: Column(
+                                                mainAxisSize: MainAxisSize.min,
+                                                children: [
+                                                  Text(
+                                                    _status,
+                                                    style: const TextStyle(
+                                                      color: Colors.white,
+                                                      fontSize: 16,
+                                                    ),
+                                                    textAlign: TextAlign.center,
+                                                  ),
+                                                  const SizedBox(height: 8),
+                                                  SelectableText(
+                                                    _disconnectReason!,
+                                                    style: const TextStyle(
+                                                      color: Colors.redAccent,
+                                                    ),
+                                                    textAlign: TextAlign.center,
+                                                  ),
+                                                ],
+                                              ),
+                                            ),
+                                          ),
+                                        ),
+                                    ],
+                                  )
+                                : Padding(
+                                    padding: const EdgeInsets.all(24),
+                                    child: Column(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        Text(
+                                          _status,
+                                          style: const TextStyle(
+                                            color: Colors.white,
+                                            fontSize: 16,
+                                          ),
+                                          textAlign: TextAlign.center,
+                                        ),
+                                        if (_disconnectReason != null) ...[
+                                          const SizedBox(height: 8),
+                                          SelectableText(
+                                            _disconnectReason!,
+                                            style: const TextStyle(
+                                              color: Colors.redAccent,
+                                            ),
+                                            textAlign: TextAlign.center,
+                                          ),
+                                        ],
+                                        const SizedBox(height: 12),
+                                        Text(
+                                          '外部纹理渲染槽位（session=#$_sessionId · ${snap?.width ?? 1920}x${snap?.height ?? 1080} · ${widget.device.h264Only ? "H.264 4:2:0" : "HEVC"} · ${_trackpadMode ? "触控板模式" : "直触模式"}）',
+                                          style: const TextStyle(
+                                              color: Colors.white70),
+                                          textAlign: TextAlign.center,
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                      ),
+                    ),
+                  );
+                },
               ),
             ),
-          ),
-        ],
+            SafeArea(
+              top: false,
+              child: SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+                child: Row(
+                  children: [
+                    _modifierChip('Esc', 0xFF1B),
+                    _modifierChip('Ctrl', 0xFFE3, sticky: true),
+                    _modifierChip('Alt', 0xFFE9, sticky: true),
+                    _modifierChip('Meta', 0xFFEB, sticky: true),
+                    _modifierChip('Shift', 0xFFE1, sticky: true),
+                    _modifierChip('←', 0xFF51),
+                    _modifierChip('↑', 0xFF52),
+                    _modifierChip('↓', 0xFF54),
+                    _modifierChip('→', 0xFF53),
+                  ],
+                ),
+              ),
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -634,6 +835,56 @@ class _ConnectDialogState extends State<_ConnectDialog> {
           key: const Key('session-connect'),
           onPressed: _submit,
           child: const Text('连接'),
+        ),
+      ],
+    );
+  }
+}
+
+class _SendTextDialog extends StatefulWidget {
+  const _SendTextDialog();
+
+  @override
+  State<_SendTextDialog> createState() => _SendTextDialogState();
+}
+
+class _SendTextDialogState extends State<_SendTextDialog> {
+  final TextEditingController _textCtrl = TextEditingController();
+
+  @override
+  void dispose() {
+    _textCtrl.dispose();
+    super.dispose();
+  }
+
+  void _submit() {
+    Navigator.of(context).pop(_textCtrl.text);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('发送文本到远端'),
+      content: TextField(
+        key: const Key('session-text-input'),
+        controller: _textCtrl,
+        autofocus: true,
+        minLines: 1,
+        maxLines: 4,
+        decoration: const InputDecoration(
+          hintText: '输入或粘贴文本（支持中文/输入法），发送时逐字转发',
+        ),
+      ),
+      actions: [
+        TextButton(
+          key: const Key('session-text-cancel'),
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          key: const Key('session-text-send'),
+          onPressed: _submit,
+          child: const Text('发送'),
         ),
       ],
     );

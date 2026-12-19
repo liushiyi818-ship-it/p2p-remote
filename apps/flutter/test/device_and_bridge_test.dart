@@ -1,12 +1,15 @@
 import 'dart:convert';
 
 import 'package:crypto/crypto.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:p2p_remote_flutter/src/bridge/pr_ffi_api.dart';
 import 'package:p2p_remote_flutter/src/models/device.dart';
 import 'package:p2p_remote_flutter/src/ui/device_list_page.dart';
 import 'package:p2p_remote_flutter/src/ui/host_trust_dialog.dart';
+import 'package:p2p_remote_flutter/src/ui/keysym.dart';
 import 'package:p2p_remote_flutter/src/ui/p2p_page.dart';
 import 'package:p2p_remote_flutter/src/ui/session_page.dart';
 import 'package:p2p_remote_flutter/src/ui/settings_page.dart';
@@ -109,7 +112,8 @@ void main() {
     expect(find.text('已连接'), findsOneWidget);
 
     final player = bridge.openedAudioPlayers.single;
-    bridge.emitSessionEvent(1, const SessionAudioVolume(left: 1000, right: 2000));
+    bridge.emitSessionEvent(
+        1, const SessionAudioVolume(left: 1000, right: 2000));
     bridge.emitSessionEvent(
       1,
       const SessionAudioPcm(
@@ -137,9 +141,223 @@ void main() {
     expect(find.text('连接已断开'), findsOneWidget);
     expect(find.textContaining('SHA-256 mismatch'), findsOneWidget);
 
-    await tester.pumpWidget(MaterialApp(key: UniqueKey(), home: const SizedBox()));
+    await tester
+        .pumpWidget(MaterialApp(key: UniqueKey(), home: const SizedBox()));
     await tester.pump();
     expect(player.isClosed, isTrue);
+  });
+
+  test('keysym helpers map physical keys and literal text', () {
+    expect(keysymForLogicalKey(LogicalKeyboardKey.arrowLeft), 0xFF51);
+    expect(keysymForLogicalKey(LogicalKeyboardKey.controlLeft), 0xFFE3);
+    expect(keysymForLogicalKey(LogicalKeyboardKey.f12), 0xFFC9);
+    expect(keysymForLogicalKey(LogicalKeyboardKey.keyA), isNull);
+    expect(keysymForCharacter('a'), 0x61);
+    expect(keysymForCharacter('A'), 0x41);
+    expect(keysymForCharacter('中'), unicodeKeysymOffset + 0x4E2D);
+    expect(keysymForCharacter('\n'), isNull);
+    expect(keysymForLogicalKeyLabel('C'), 0x63);
+    expect(keysymForLogicalKeyLabel(' '), 0x20);
+    expect(
+      textToKeysyms('A中\n', unicodeAscii: true).toList(),
+      [unicodeKeysymOffset + 0x41, unicodeKeysymOffset + 0x4E2D, 0xFF0D],
+    );
+    expect(
+      textToKeysyms('a!\t', unicodeAscii: false).toList(),
+      [0x61, 0x21, 0xFF09],
+    );
+  });
+
+  testWidgets('SessionPage renders remote framebuffer frames as RawImage',
+      (tester) async {
+    final bridge = MockPrFfiBridge();
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Builder(
+          builder: (context) => ElevatedButton(
+            onPressed: () {
+              Navigator.of(context).push(
+                MaterialPageRoute<void>(
+                  builder: (_) => SessionPage(
+                    device: const RemoteDevice(
+                      id: 'frame-vnc',
+                      name: 'Frame VNC',
+                      host: '192.168.1.41',
+                      port: 5900,
+                      protocol: ProtocolKind.vnc,
+                    ),
+                    bridge: bridge,
+                  ),
+                ),
+              );
+            },
+            child: const Text('open-frame-session'),
+          ),
+        ),
+      ),
+    );
+
+    await tester.tap(find.text('open-frame-session'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+    await tester.tap(find.byKey(const Key('session-connect')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.pump();
+    expect(find.text('已连接'), findsOneWidget);
+
+    bridge.emitSessionEvent(
+      1,
+      SessionFrame(
+        width: 2,
+        height: 2,
+        rgba: Uint8List.fromList([
+          255, 0, 0, 255, //
+          0, 255, 0, 255, //
+          0, 0, 255, 255, //
+          255, 255, 255, 255, //
+        ]),
+      ),
+    );
+    await tester.pump(const Duration(milliseconds: 100));
+    await tester.runAsync(() async {
+      for (var i = 0; i < 50 && find.byType(RawImage).evaluate().isEmpty; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+        await tester.pump();
+      }
+    });
+    await tester.pump();
+    final rawImage = tester.widget<RawImage>(find.byType(RawImage));
+    expect(rawImage.image?.width, 2);
+    expect(rawImage.image?.height, 2);
+    expect(find.text('已连接'), findsNothing);
+
+    await tester
+        .pumpWidget(MaterialApp(key: UniqueKey(), home: const SizedBox()));
+    await tester.pump();
+  });
+
+  testWidgets(
+      'SessionPage forwards hardware keys, scroll wheel and software text input',
+      (tester) async {
+    final bridge = MockPrFfiBridge();
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Builder(
+          builder: (context) => ElevatedButton(
+            onPressed: () {
+              Navigator.of(context).push(
+                MaterialPageRoute<void>(
+                  builder: (_) => SessionPage(
+                    device: const RemoteDevice(
+                      id: 'input-rdp',
+                      name: 'Input RDP',
+                      host: '192.168.1.42',
+                      port: 3389,
+                      protocol: ProtocolKind.rdp,
+                    ),
+                    bridge: bridge,
+                  ),
+                ),
+              );
+            },
+            child: const Text('open-input-session'),
+          ),
+        ),
+      ),
+    );
+
+    await tester.tap(find.text('open-input-session'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+    await tester.tap(find.byKey(const Key('session-connect')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.pump();
+    expect(find.text('已连接'), findsOneWidget);
+
+    await tester.sendKeyDownEvent(
+      LogicalKeyboardKey.keyA,
+      character: 'a',
+      physicalKey: PhysicalKeyboardKey.keyA,
+    );
+    await tester.sendKeyUpEvent(
+      LogicalKeyboardKey.keyA,
+      physicalKey: PhysicalKeyboardKey.keyA,
+    );
+    await tester.sendKeyDownEvent(
+      LogicalKeyboardKey.shiftLeft,
+      physicalKey: PhysicalKeyboardKey.shiftLeft,
+    );
+    await tester.sendKeyUpEvent(
+      LogicalKeyboardKey.shiftLeft,
+      physicalKey: PhysicalKeyboardKey.shiftLeft,
+    );
+    await tester.sendKeyDownEvent(
+      LogicalKeyboardKey.controlLeft,
+      physicalKey: PhysicalKeyboardKey.controlLeft,
+    );
+    await tester.sendKeyDownEvent(
+      LogicalKeyboardKey.keyC,
+      physicalKey: PhysicalKeyboardKey.keyC,
+    );
+    await tester.sendKeyUpEvent(
+      LogicalKeyboardKey.keyC,
+      physicalKey: PhysicalKeyboardKey.keyC,
+    );
+    await tester.sendKeyUpEvent(
+      LogicalKeyboardKey.controlLeft,
+      physicalKey: PhysicalKeyboardKey.controlLeft,
+    );
+    await tester.sendEventToBinding(
+      const PointerScrollEvent(
+        position: Offset(400, 300),
+        scrollDelta: Offset(0, 120),
+      ),
+    );
+    await tester.pump();
+    expect(
+      bridge.sentKeys.map((e) => (e.keysym, e.pressed)).toList(),
+      [
+        (0x61, true),
+        (0x61, false),
+        (0xFFE1, true),
+        (0xFFE1, false),
+        (0xFFE3, true),
+        (0x63, true),
+        (0x63, false),
+        (0xFFE3, false),
+      ],
+    );
+    expect(bridge.sentScrolls.single, (sessionId: 1, dx: 0, dy: 120));
+
+    await tester.tap(find.byKey(const Key('session-send-text')));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byKey(const Key('session-text-input')), 'A中');
+    await tester.tap(find.byKey(const Key('session-text-send')));
+    await tester.pumpAndSettle();
+    expect(
+      bridge.sentKeys.skip(8).map((e) => (e.keysym, e.pressed)).toList(),
+      [
+        (unicodeKeysymOffset + 0x41, true),
+        (unicodeKeysymOffset + 0x41, false),
+        (unicodeKeysymOffset + 0x4E2D, true),
+        (unicodeKeysymOffset + 0x4E2D, false),
+      ],
+    );
+
+    await tester.sendKeyDownEvent(
+      LogicalKeyboardKey.keyB,
+      character: 'b',
+      physicalKey: PhysicalKeyboardKey.keyB,
+    );
+    await tester
+        .pumpWidget(MaterialApp(key: UniqueKey(), home: const SizedBox()));
+    await tester.pump();
+    expect(
+      bridge.sentKeys.last,
+      (sessionId: 1, keysym: 0x62, pressed: false),
+    );
   });
 
   testWidgets(
@@ -217,8 +435,7 @@ void main() {
     await tester.pumpWidget(const MaterialApp(home: SizedBox()));
   });
 
-  testWidgets(
-      'SessionPage aborts when host certificate trust is rejected',
+  testWidgets('SessionPage aborts when host certificate trust is rejected',
       (tester) async {
     final bridge = MockPrFfiBridge();
     final certDer = utf8.encode('rejected-tofu-cert');

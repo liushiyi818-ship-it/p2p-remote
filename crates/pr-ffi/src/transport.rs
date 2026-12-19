@@ -3,7 +3,7 @@
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use pr_core::{CoreError, InputEvent, SessionEvent};
 use pr_rdp::{
@@ -21,6 +21,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use crate::{FfiConnectConfig, ManagerState};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const FRAME_INTERVAL: Duration = Duration::from_millis(33);
 
 #[flutter_rust_bridge::frb(ignore)]
 pub(crate) enum SessionCommand {
@@ -51,6 +52,42 @@ pub(crate) fn clamp_dimension(value: u32) -> u16 {
 #[flutter_rust_bridge::frb(ignore)]
 pub(crate) fn push_event(inner: &Arc<Mutex<ManagerState>>, id: u64, event: SessionEvent) {
     update_record(inner, id, |rec| rec.events.push(event));
+}
+
+/// 队列中只保留最新一帧，避免解码/UI 消费较慢时帧缓冲事件无限堆积。
+fn push_frame(inner: &Arc<Mutex<ManagerState>>, id: u64, width: u16, height: u16, rgba: Vec<u8>) {
+    if width == 0 || height == 0 {
+        return;
+    }
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|pixels| pixels.checked_mul(4));
+    if expected != Some(rgba.len()) {
+        return;
+    }
+    let width = u32::from(width);
+    let height = u32::from(height);
+    update_record(inner, id, |rec| {
+        rec.events
+            .retain(|event| !matches!(event, SessionEvent::Frame { .. }));
+        rec.events.push(SessionEvent::Frame {
+            width,
+            height,
+            rgba,
+        });
+    });
+}
+
+fn capture_frame(buffer: Option<&[u8]>, dimensions: Option<(u16, u16)>) -> Option<Vec<u8>> {
+    let (width, height) = dimensions?;
+    let bytes = buffer?;
+    let expected = (usize::from(width))
+        .checked_mul(usize::from(height))
+        .and_then(|pixels| pixels.checked_mul(4))?;
+    if width == 0 || height == 0 || bytes.len() != expected {
+        return None;
+    }
+    Some(bytes.to_vec())
 }
 
 fn update_record(
@@ -267,6 +304,11 @@ async fn run_rdp(
         }
     }
 
+    let mut frame_dirty = false;
+    let mut frame_tick = tokio::time::interval(FRAME_INTERVAL);
+    frame_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    frame_tick.tick().await;
+
     loop {
         tokio::select! {
             biased;
@@ -281,6 +323,11 @@ async fn run_rdp(
                                 }
                                 RdpSessionEvent::DesktopResized { width, height } => {
                                     update_desktop_size(&inner, id, width, height);
+                                    frame_dirty = true;
+                                }
+                                RdpSessionEvent::GraphicsUpdate { .. }
+                                | RdpSessionEvent::EgfxFrameComplete { .. } => {
+                                    frame_dirty = true;
                                 }
                                 RdpSessionEvent::AudioPcm {
                                     sample_rate,
@@ -331,6 +378,17 @@ async fn run_rdp(
                     }
                 }
             }
+            _ = frame_tick.tick() => {
+                if frame_dirty {
+                    let dimensions = session.framebuffer_dimensions();
+                    if let (Some((width, height)), Some(rgba)) =
+                        (dimensions, capture_frame(session.framebuffer(), dimensions))
+                    {
+                        push_frame(&inner, id, width, height, rgba);
+                    }
+                    frame_dirty = false;
+                }
+            }
             command = commands.recv() => {
                 match command {
                     Some(SessionCommand::Input(event)) => {
@@ -355,8 +413,21 @@ type ProbedRsaHostKey = (Vec<u8>, String);
 
 enum VncDriverEvent {
     Clipboard(String),
-    Resized { width: u16, height: u16 },
+    Resized {
+        width: u16,
+        height: u16,
+    },
+    Frame {
+        width: u16,
+        height: u16,
+        rgba: Vec<u8>,
+    },
     Closed(Option<String>),
+}
+
+enum ReaderStep {
+    Message(pr_core::Result<Option<VncEvent>>),
+    Tick,
 }
 
 async fn run_vnc(
@@ -561,9 +632,51 @@ async fn run_vnc(
     let reader_events = event_tx.clone();
     let update_tx = write_tx.clone();
     let reader_task = tokio::task::spawn_local(async move {
+        let mut frame_pending = false;
+        let mut last_frame_emit: Option<Instant> = None;
         loop {
-            match session.read_server_message(&mut reader).await {
-                Ok(Some(event)) => {
+            if frame_pending {
+                let due = last_frame_emit
+                    .map(|last| last.elapsed() >= FRAME_INTERVAL)
+                    .unwrap_or(true);
+                if due {
+                    if let Some(fb) = session.framebuffer() {
+                        let (width, height) = (fb.width(), fb.height());
+                        let rgba = fb.as_bytes();
+                        if width > 0
+                            && height > 0
+                            && rgba.len() == usize::from(width) * usize::from(height) * 4
+                        {
+                            let sent = reader_events
+                                .send(VncDriverEvent::Frame {
+                                    width,
+                                    height,
+                                    rgba: rgba.to_vec(),
+                                })
+                                .is_ok();
+                            if !sent {
+                                break;
+                            }
+                            last_frame_emit = Some(Instant::now());
+                        }
+                    }
+                    frame_pending = false;
+                }
+            }
+            let sleep_for = if frame_pending {
+                last_frame_emit
+                    .map(|last| FRAME_INTERVAL.saturating_sub(last.elapsed()))
+                    .unwrap_or(Duration::ZERO)
+            } else {
+                Duration::from_secs(3600)
+            };
+            let step = tokio::select! {
+                result = session.read_server_message(&mut reader) => ReaderStep::Message(result),
+                _ = tokio::time::sleep(sleep_for) => ReaderStep::Tick,
+            };
+            match step {
+                ReaderStep::Tick => {}
+                ReaderStep::Message(Ok(Some(event))) => {
                     let resized = event.contains_desktop_size();
                     let framebuffer_update = event.is_framebuffer_update();
                     match event {
@@ -575,16 +688,22 @@ async fn run_vnc(
                         VncEvent::FramebufferUpdated { .. } => {
                             if resized {
                                 if let Some(fb) = session.framebuffer() {
-                                    let _ = reader_events.send(VncDriverEvent::Resized {
-                                        width: fb.width(),
-                                        height: fb.height(),
-                                    });
+                                    if reader_events
+                                        .send(VncDriverEvent::Resized {
+                                            width: fb.width(),
+                                            height: fb.height(),
+                                        })
+                                        .is_err()
+                                    {
+                                        break;
+                                    }
                                 }
                             }
                         }
                         VncEvent::Bell => {}
                     }
                     if framebuffer_update {
+                        frame_pending = true;
                         if let Some(fb) = session.framebuffer() {
                             let request = encode_framebuffer_update_request(
                                 !resized,
@@ -599,11 +718,11 @@ async fn run_vnc(
                         }
                     }
                 }
-                Ok(None) => {
+                ReaderStep::Message(Ok(None)) => {
                     let _ = reader_events.send(VncDriverEvent::Closed(None));
                     break;
                 }
-                Err(err) => {
+                ReaderStep::Message(Err(err)) => {
                     let _ = reader_events.send(VncDriverEvent::Closed(Some(format!(
                         "VNC session ended: {err}"
                     ))));
@@ -632,6 +751,9 @@ async fn run_vnc(
                     }
                     Some(VncDriverEvent::Resized { width, height }) => {
                         update_desktop_size(&inner, id, width, height);
+                    }
+                    Some(VncDriverEvent::Frame { width, height, rgba }) => {
+                        push_frame(&inner, id, width, height, rgba);
                     }
                     Some(VncDriverEvent::Closed(reason)) => {
                         mark_disconnected(

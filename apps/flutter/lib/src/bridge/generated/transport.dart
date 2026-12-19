@@ -6,8 +6,8 @@
 import 'frb_generated.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `clamp_dimension`, `mark_connected`, `mark_disconnected`, `new`, `push_event`, `resolve_addr`, `resolve_pin_env`, `resolve_secret`, `run_rdp`, `run_session`, `run_vnc`, `send`, `spawn_session`, `update_desktop_size`, `update_record`
-// These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `SessionCommand`, `VncDriverEvent`
+// These functions are ignored because they are not marked as `pub`: `capture_frame`, `clamp_dimension`, `mark_connected`, `mark_disconnected`, `new`, `push_event`, `push_frame`, `resolve_addr`, `resolve_pin_env`, `resolve_secret`, `run_rdp`, `run_session`, `run_vnc`, `send`, `spawn_session`, `update_desktop_size`, `update_record`
+// These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `ReaderStep`, `SessionCommand`, `VncDriverEvent`
 // These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `fmt`
 
 // Rust type: RustOpaqueNom<flutter_rust_bridge::for_generated::RustAutoOpaqueInner< SessionControl>>

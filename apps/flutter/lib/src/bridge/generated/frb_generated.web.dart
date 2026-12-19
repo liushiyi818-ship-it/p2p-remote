@@ -998,6 +998,14 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
     if (raw is SessionEvent_AudioClose) {
       return [8].jsify()!;
     }
+    if (raw is SessionEvent_Frame) {
+      return [
+        9,
+        cst_encode_u_32(raw.width),
+        cst_encode_u_32(raw.height),
+        cst_encode_list_prim_u_8_strict(raw.rgba)
+      ].jsify()!;
+    }
 
     throw Exception('unreachable');
   }

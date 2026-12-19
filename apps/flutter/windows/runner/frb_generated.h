@@ -210,6 +210,12 @@ typedef struct wire_cst_SessionEvent_AudioVolume {
   uint16_t right;
 } wire_cst_SessionEvent_AudioVolume;
 
+typedef struct wire_cst_SessionEvent_Frame {
+  uint32_t width;
+  uint32_t height;
+  struct wire_cst_list_prim_u_8_strict *rgba;
+} wire_cst_SessionEvent_Frame;
+
 typedef union SessionEventKind {
   struct wire_cst_SessionEvent_Connected Connected;
   struct wire_cst_SessionEvent_Disconnected Disconnected;
@@ -217,6 +223,7 @@ typedef union SessionEventKind {
   struct wire_cst_SessionEvent_HostCertificate HostCertificate;
   struct wire_cst_SessionEvent_AudioPcm AudioPcm;
   struct wire_cst_SessionEvent_AudioVolume AudioVolume;
+  struct wire_cst_SessionEvent_Frame Frame;
 } SessionEventKind;
 
 typedef struct wire_cst_session_event {
