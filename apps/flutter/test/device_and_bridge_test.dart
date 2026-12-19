@@ -292,6 +292,28 @@ void main() {
     );
     expect(buffer.sublist(4, 12), [1, 2, 3, 4, 5, 6, 7, 8]);
     expect(buffer.sublist(16, 24), [9, 10, 11, 12, 13, 14, 15, 16]);
+    expect(
+      applyFramePatch(
+        buffer,
+        3,
+        2,
+        SessionFramePatch(
+          x: 0,
+          y: 1,
+          width: 3,
+          height: 1,
+          rgba: Uint8List.fromList([
+            21, 22, 23, 24, 25, 26, 27, 28, //
+            29, 30, 31, 32, //
+          ]),
+        ),
+      ),
+      isTrue,
+    );
+    expect(
+      buffer.sublist(12, 24),
+      [21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32],
+    );
 
     final snapshot = Uint8List.fromList(buffer);
     expect(

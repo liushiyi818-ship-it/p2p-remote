@@ -210,6 +210,16 @@ bool applyFramePatch(
   if (buffer.length != bufferWidth * bufferHeight * 4) return false;
   final rowBytes = patch.width * 4;
   if (patch.rgba.length != rowBytes * patch.height) return false;
+  if (patch.x == 0 && patch.width == bufferWidth) {
+    final start = patch.y * bufferWidth * 4;
+    buffer.setRange(
+      start,
+      start + rowBytes * patch.height,
+      patch.rgba,
+      0,
+    );
+    return true;
+  }
   for (var row = 0; row < patch.height; row++) {
     final dst = ((patch.y + row) * bufferWidth + patch.x) * 4;
     final src = row * rowBytes;

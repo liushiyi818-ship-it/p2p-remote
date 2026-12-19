@@ -190,7 +190,14 @@ class _SessionPageState extends State<SessionPage> {
   int _frameGeneration = 0;
   bool _decodingFrame = false;
   bool _hasFrameImage = false;
+  DateTime? _decodeStartedAt;
   (int, int)? _lastDecodeTarget;
+
+  /// 单帧解码目标像素上限，避免高分辨率横屏/桌面场景每帧按原始分辨率解码。
+  static const int _maxDecodePixels = 1920 * 1080;
+
+  /// 帧解码期间暂缓事件轮询形成背压；超过该时长后恢复轮询，避免异常时状态刷新被卡住。
+  static const Duration _decodePollPauseLimit = Duration(milliseconds: 250);
   final ValueNotifier<ui.Image?> _frameImageNotifier =
       ValueNotifier<ui.Image?>(null);
 
@@ -329,6 +336,7 @@ class _SessionPageState extends State<SessionPage> {
       _frameBufferWidth = 0;
       _frameBufferHeight = 0;
       _frameDirty = false;
+      _decodeStartedAt = null;
       _frameGeneration += 1;
       _disposeImageAfterFrame(previousImage);
       final previousCursor = _cursorBitmap;
@@ -480,6 +488,14 @@ class _SessionPageState extends State<SessionPage> {
   Future<void> _refreshSession() async {
     final id = _sessionId;
     if (id == null || _refreshing) return;
+    // 帧解码尚未完成时暂缓拉取事件：Rust 端只保留一个未消费帧补丁并在后续拍补发最新
+    // 差分，跨 FFI 与缓冲拷贝节奏随实际显示速度自然收敛，避免事件/整帧在队列堆积。
+    final decodeStartedAt = _decodeStartedAt;
+    if (_decodingFrame &&
+        decodeStartedAt != null &&
+        DateTime.now().difference(decodeStartedAt) < _decodePollPauseLimit) {
+      return;
+    }
     _refreshing = true;
     try {
       List<SessionEvent> events;
@@ -692,6 +708,7 @@ class _SessionPageState extends State<SessionPage> {
         }
         final generation = _frameGeneration;
         final target = _decodeTargetSize(width, height);
+        _decodeStartedAt = DateTime.now();
         final image = await _decodeFrame(
           width,
           height,
@@ -718,6 +735,7 @@ class _SessionPageState extends State<SessionPage> {
         _disposeImageAfterFrame(previous);
       }
     } finally {
+      _decodeStartedAt = null;
       _decodingFrame = false;
     }
   }
@@ -750,8 +768,13 @@ class _SessionPageState extends State<SessionPage> {
         scaleX = scale;
         scaleY = scale;
     }
-    final tw = (width * scaleX).round().clamp(1, width);
-    final th = (height * scaleY).round().clamp(1, height);
+    var tw = (width * scaleX).round().clamp(1, width);
+    var th = (height * scaleY).round().clamp(1, height);
+    if (tw * th > _maxDecodePixels) {
+      final factor = math.sqrt(_maxDecodePixels / (tw * th));
+      tw = (tw * factor).round().clamp(1, tw);
+      th = (th * factor).round().clamp(1, th);
+    }
     if (tw >= width && th >= height) return null;
     return (tw, th);
   }

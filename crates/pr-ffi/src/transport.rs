@@ -57,14 +57,19 @@ pub(crate) fn push_event(inner: &Arc<Mutex<ManagerState>>, id: u64, event: Sessi
     update_record(inner, id, |rec| rec.events.push(event));
 }
 
-/// 待发送帧事件上限：超过后改为全帧并清理旧增量，避免 UI 消费慢时队列无限增长。
-const MAX_PENDING_FRAME_EVENTS: usize = 16;
+/// 大帧发布最小间隔：整屏/半屏以上区域的高频更新（如视频播放）限制到约 30fps，
+/// 小区域交互更新仍保持 60fps。
+const LARGE_FRAME_MIN_INTERVAL: Duration = Duration::from_millis(24);
+const LARGE_FRAME_MIN_PIXELS: usize = 1280 * 720;
 
 /// 帧缓冲增量发送器：首帧或尺寸变化发送全帧，其余仅发送变化矩形。
+/// 同一个会话最多只保留一个未被 UI 取走的帧事件：UI 消费较慢时本次发布直接跳过，
+/// 由调用方保留脏区并在后续拍基于最新帧缓冲重新差分，避免事件队列堆积和大帧回退。
 #[flutter_rust_bridge::frb(ignore)]
 #[derive(Debug, Default)]
 struct FrameEmitter {
     previous: Option<FrameState>,
+    last_emit: Option<Instant>,
 }
 
 #[flutter_rust_bridge::frb(ignore)]
@@ -83,12 +88,16 @@ impl FrameEmitter {
         width: u16,
         height: u16,
         rgba: &[u8],
-    ) {
-        self.emit_within(inner, id, width, height, rgba, None);
+    ) -> bool {
+        self.emit_within(inner, id, width, height, rgba, None)
     }
 
     /// `bounds` 为本次允许扫描的脏矩形 `(min_x, min_y, max_x, max_y)`（右/下为开区间），
     /// `None` 表示扫描整帧。仅用于缩小差分范围，帧缓冲内容仍以实际像素比较为准。
+    ///
+    /// 返回 `true` 表示当前帧缓冲已与发送端状态同步（已发送增量或像素没有变化，
+    /// 调用方可清除脏区）；返回 `false` 表示上一帧事件尚未被消费、本次大帧被节流
+    /// 或帧数据无效，调用方应保留脏区并在后续拍重试。
     fn emit_within(
         &mut self,
         inner: &Arc<Mutex<ManagerState>>,
@@ -97,12 +106,17 @@ impl FrameEmitter {
         height: u16,
         rgba: &[u8],
         bounds: Option<(usize, usize, usize, usize)>,
-    ) {
+    ) -> bool {
         let expected = usize::from(width)
             .checked_mul(usize::from(height))
             .and_then(|pixels| pixels.checked_mul(4));
         if width == 0 || height == 0 || expected != Some(rgba.len()) {
-            return;
+            return false;
+        }
+        if has_pending_frame_event(inner, id)
+            || self.should_throttle(width, height, bounds)
+        {
+            return false;
         }
         let same_dimensions = self
             .previous
@@ -115,24 +129,72 @@ impl FrameEmitter {
                 height,
                 rgba: rgba.to_vec(),
             });
-            return;
+            self.last_emit = Some(Instant::now());
+            return true;
         }
-        let previous = self.previous.as_ref().expect("dimensions checked");
+        let previous = self.previous.as_mut().expect("dimensions checked");
         let Some(rect) = diff_patch_rect(&previous.rgba, rgba, width, height, bounds) else {
-            return;
+            return true;
         };
-        let patch = extract_patch(rgba, width, rect);
-        let used_full = queue_patch_or_full(inner, id, width, height, rgba, rect, patch.clone());
-        if used_full {
-            self.previous = Some(FrameState {
-                width,
-                height,
-                rgba: rgba.to_vec(),
-            });
-        } else if let Some(state) = self.previous.as_mut() {
-            apply_patch(&mut state.rgba, width, rect, &patch);
-        }
+        let patch = capture_patch(&mut previous.rgba, rgba, width, rect);
+        let (x, y, patch_width, patch_height) = rect;
+        push_event(
+            inner,
+            id,
+            SessionEvent::FramePatch {
+                x: x as u32,
+                y: y as u32,
+                width: patch_width as u32,
+                height: patch_height as u32,
+                rgba: patch,
+            },
+        );
+        self.last_emit = Some(Instant::now());
+        true
     }
+
+    fn should_throttle(
+        &self,
+        width: u16,
+        height: u16,
+        bounds: Option<(usize, usize, usize, usize)>,
+    ) -> bool {
+        let Some(last) = self.last_emit else {
+            return false;
+        };
+        let width = usize::from(width);
+        let height = usize::from(height);
+        let total = width.saturating_mul(height);
+        if total < LARGE_FRAME_MIN_PIXELS {
+            return false;
+        }
+        let area = match bounds {
+            Some((x0, y0, x1, y1)) => {
+                let x0 = x0.min(width);
+                let y0 = y0.min(height);
+                let x1 = x1.min(width);
+                let y1 = y1.min(height);
+                x1.saturating_sub(x0).saturating_mul(y1.saturating_sub(y0))
+            }
+            None => total,
+        };
+        if area.saturating_mul(2) < total {
+            return false;
+        }
+        last.elapsed() < LARGE_FRAME_MIN_INTERVAL
+    }
+}
+
+fn has_pending_frame_event(inner: &Arc<Mutex<ManagerState>>, id: u64) -> bool {
+    let guard = inner.lock().expect("session manager poisoned");
+    guard.sessions.get(&id).is_some_and(|rec| {
+        rec.events.iter().any(|event| {
+            matches!(
+                event,
+                SessionEvent::Frame { .. } | SessionEvent::FramePatch { .. }
+            )
+        })
+    })
 }
 
 fn push_full_frame(
@@ -142,70 +204,15 @@ fn push_full_frame(
     height: u16,
     rgba: &[u8],
 ) {
-    let width = u32::from(width);
-    let height = u32::from(height);
-    let rgba = rgba.to_vec();
-    update_record(inner, id, |rec| {
-        rec.events.retain(|event| {
-            !matches!(
-                event,
-                SessionEvent::Frame { .. } | SessionEvent::FramePatch { .. }
-            )
-        });
-        rec.events.push(SessionEvent::Frame {
-            width,
-            height,
-            rgba,
-        });
-    });
-}
-
-fn queue_patch_or_full(
-    inner: &Arc<Mutex<ManagerState>>,
-    id: u64,
-    width: u16,
-    height: u16,
-    rgba: &[u8],
-    rect: (usize, usize, usize, usize),
-    patch: Vec<u8>,
-) -> bool {
-    let (x, y, patch_width, patch_height) = rect;
-    let mut used_full = false;
-    update_record(inner, id, |rec| {
-        let pending = rec
-            .events
-            .iter()
-            .filter(|event| {
-                matches!(
-                    event,
-                    SessionEvent::Frame { .. } | SessionEvent::FramePatch { .. }
-                )
-            })
-            .count();
-        if pending >= MAX_PENDING_FRAME_EVENTS {
-            rec.events.retain(|event| {
-                !matches!(
-                    event,
-                    SessionEvent::Frame { .. } | SessionEvent::FramePatch { .. }
-                )
-            });
-            rec.events.push(SessionEvent::Frame {
-                width: u32::from(width),
-                height: u32::from(height),
-                rgba: rgba.to_vec(),
-            });
-            used_full = true;
-        } else {
-            rec.events.push(SessionEvent::FramePatch {
-                x: x as u32,
-                y: y as u32,
-                width: patch_width as u32,
-                height: patch_height as u32,
-                rgba: patch,
-            });
-        }
-    });
-    used_full
+    push_event(
+        inner,
+        id,
+        SessionEvent::Frame {
+            width: u32::from(width),
+            height: u32::from(height),
+            rgba: rgba.to_vec(),
+        },
+    );
 }
 
 fn diff_patch_rect(
@@ -265,29 +272,32 @@ fn diff_patch_rect(
     }
 }
 
-fn extract_patch(current: &[u8], width: u16, rect: (usize, usize, usize, usize)) -> Vec<u8> {
+/// 从当前帧提取脏矩形补丁，同时把同一区域同步进 `previous`（一次遍历完成拷贝）。
+fn capture_patch(
+    previous: &mut [u8],
+    current: &[u8],
+    width: u16,
+    rect: (usize, usize, usize, usize),
+) -> Vec<u8> {
     let width = usize::from(width);
     let (x, y, patch_width, patch_height) = rect;
     let row_bytes = width * 4;
     let patch_row_bytes = patch_width * 4;
+    if x == 0 && patch_width == width {
+        let start = y * row_bytes;
+        let len = patch_row_bytes * patch_height;
+        let patch = current[start..start + len].to_vec();
+        previous[start..start + len].copy_from_slice(&patch);
+        return patch;
+    }
     let mut patch = Vec::with_capacity(patch_row_bytes * patch_height);
     for row in y..y + patch_height {
         let start = row * row_bytes + x * 4;
-        patch.extend_from_slice(&current[start..start + patch_row_bytes]);
+        let slice = &current[start..start + patch_row_bytes];
+        patch.extend_from_slice(slice);
+        previous[start..start + patch_row_bytes].copy_from_slice(slice);
     }
     patch
-}
-
-fn apply_patch(previous: &mut [u8], width: u16, rect: (usize, usize, usize, usize), patch: &[u8]) {
-    let width = usize::from(width);
-    let (x, y, patch_width, patch_height) = rect;
-    let row_bytes = width * 4;
-    let patch_row_bytes = patch_width * 4;
-    for row in 0..patch_height {
-        let dst = (y + row) * row_bytes + x * 4;
-        let src = row * patch_row_bytes;
-        previous[dst..dst + patch_row_bytes].copy_from_slice(&patch[src..src + patch_row_bytes]);
-    }
 }
 
 /// 待发送音频 PCM 事件上限（事件数与累计 PCM 字节数双阈值）；
@@ -630,7 +640,11 @@ async fn run_rdp(
                                     });
                                 }
                                 RdpSessionEvent::EgfxFrameComplete { .. } => {
-                                    frame_dirty = true;
+                                    // 像素更新会伴随 GraphicsUpdate；仅在没有待处理脏区时
+                                    // 作为兜底，避免帧完成事件单独触发整帧无谓差分。
+                                    if dirty_bounds.is_some() {
+                                        frame_dirty = true;
+                                    }
                                 }
                                 RdpSessionEvent::AudioPcm {
                                     sample_rate,
@@ -719,10 +733,16 @@ async fn run_rdp(
                     if let (Some((width, height)), Some(rgba)) =
                         (session.framebuffer_dimensions(), session.framebuffer())
                     {
-                        frame_emitter.emit_within(&inner, id, width, height, rgba, dirty_bounds);
+                        if frame_emitter
+                            .emit_within(&inner, id, width, height, rgba, dirty_bounds)
+                        {
+                            frame_dirty = false;
+                            dirty_bounds = None;
+                        }
+                    } else {
+                        frame_dirty = false;
+                        dirty_bounds = None;
                     }
-                    frame_dirty = false;
-                    dirty_bounds = None;
                 }
             }
             command = commands.recv() => {
@@ -975,10 +995,15 @@ async fn run_vnc(
                 if due {
                     if let Some(fb) = session.framebuffer() {
                         let (width, height) = (fb.width(), fb.height());
-                        frame_emitter.emit(&reader_inner, id, width, height, fb.as_bytes());
+                        if frame_emitter
+                            .emit(&reader_inner, id, width, height, fb.as_bytes())
+                        {
+                            frame_pending = false;
+                        }
                         last_frame_emit = Some(Instant::now());
+                    } else {
+                        frame_pending = false;
                     }
-                    frame_pending = false;
                 }
             }
             let sleep_for = if frame_pending {
@@ -1257,46 +1282,87 @@ mod tests {
     }
 
     #[test]
-    fn frame_emitter_switches_to_full_frame_when_backlog_is_large() {
+    fn frame_emitter_keeps_single_pending_frame_and_skips_until_drained() {
         let (inner, id) = test_state();
         let mut emitter = FrameEmitter::default();
         let mut frame = vec![0u8; 4 * 2 * 4];
-        emitter.emit(&inner, id, 4, 2, &frame);
-        assert_eq!(drain(&inner, id).len(), 1);
+        assert!(emitter.emit(&inner, id, 4, 2, &frame));
 
-        for step in 0..MAX_PENDING_FRAME_EVENTS {
-            set_pixel(&mut frame, 4, 0, 0, [step as u8 + 1, 0, 0, 255]);
-            emitter.emit(&inner, id, 4, 2, &frame);
-        }
-        let pending = inner
-            .lock()
-            .unwrap()
-            .sessions
-            .get(&id)
-            .unwrap()
-            .events
-            .len();
-        assert_eq!(pending, MAX_PENDING_FRAME_EVENTS);
-        assert!(inner
-            .lock()
-            .unwrap()
-            .sessions
-            .get(&id)
-            .unwrap()
-            .events
-            .iter()
-            .all(|event| matches!(event, SessionEvent::FramePatch { .. })));
-
-        set_pixel(&mut frame, 4, 0, 0, [250, 0, 0, 255]);
-        emitter.emit(&inner, id, 4, 2, &frame);
+        set_pixel(&mut frame, 4, 0, 0, [1, 0, 0, 255]);
+        assert!(!emitter.emit(&inner, id, 4, 2, &frame));
+        set_pixel(&mut frame, 4, 3, 1, [2, 0, 0, 255]);
+        assert!(!emitter.emit(&inner, id, 4, 2, &frame));
+        assert_eq!(
+            inner
+                .lock()
+                .unwrap()
+                .sessions
+                .get(&id)
+                .unwrap()
+                .events
+                .len(),
+            1
+        );
         assert_eq!(
             drain(&inner, id),
             vec![SessionEvent::Frame {
                 width: 4,
                 height: 2,
-                rgba: frame,
+                rgba: vec![0u8; 4 * 2 * 4],
             }]
         );
+
+        // 消费后基于上次已发送帧一次性补发最新差分。
+        assert!(emitter.emit(&inner, id, 4, 2, &frame));
+        assert_eq!(
+            drain(&inner, id),
+            vec![SessionEvent::FramePatch {
+                x: 0,
+                y: 0,
+                width: 4,
+                height: 2,
+                rgba: frame.clone(),
+            }]
+        );
+
+        // 未消费的增量同样阻塞下一次发布，避免事件连续堆积。
+        set_pixel(&mut frame, 4, 1, 0, [3, 0, 0, 255]);
+        assert!(emitter.emit(&inner, id, 4, 2, &frame));
+        set_pixel(&mut frame, 4, 1, 0, [4, 0, 0, 255]);
+        assert!(!emitter.emit(&inner, id, 4, 2, &frame));
+        assert_eq!(
+            drain(&inner, id),
+            vec![SessionEvent::FramePatch {
+                x: 1,
+                y: 0,
+                width: 1,
+                height: 1,
+                rgba: vec![3, 0, 0, 255],
+            }]
+        );
+        assert!(emitter.emit(&inner, id, 4, 2, &frame));
+        assert_eq!(
+            drain(&inner, id),
+            vec![SessionEvent::FramePatch {
+                x: 1,
+                y: 0,
+                width: 1,
+                height: 1,
+                rgba: vec![4, 0, 0, 255],
+            }]
+        );
+    }
+
+    #[test]
+    fn frame_emitter_throttles_large_area_updates() {
+        let mut emitter = FrameEmitter::default();
+        assert!(!emitter.should_throttle(1920, 1080, None));
+        emitter.last_emit = Some(Instant::now());
+        assert!(emitter.should_throttle(1920, 1080, None));
+        assert!(emitter.should_throttle(1920, 1080, Some((0, 0, 1920, 1080))));
+        assert!(emitter.should_throttle(1920, 1080, Some((0, 0, 1920, 600))));
+        assert!(!emitter.should_throttle(1920, 1080, Some((0, 0, 100, 100))));
+        assert!(!emitter.should_throttle(800, 600, None));
     }
 
     #[test]
